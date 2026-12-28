@@ -12,7 +12,8 @@ import (
 )
 
 // LSN (Log Sequence Number) is a monotonically increasing identifier
-// for log records. It represents the byte offset in the WAL file.
+// for log records. It counts the bytes logged so far, so it keeps growing when
+// old records are removed from the file.
 type LSN uint64
 
 // InvalidLSN represents an invalid/unset LSN.
@@ -54,6 +55,14 @@ const (
 
 	// RecordCLR is a Compensation Log Record for undo operations.
 	RecordCLR
+
+	// RecordSchemaChange marks a change to table definitions, which are not
+	// logged. Rows logged on either side of it may need different definitions,
+	// so a backup from before it cannot be rolled forward past it.
+	RecordSchemaChange
+
+	// RecordPadding takes up space and means nothing.
+	RecordPadding
 )
 
 // String returns the name of the record type.
@@ -79,6 +88,10 @@ func (rt RecordType) String() string {
 		return "CHECKPOINT_END"
 	case RecordCLR:
 		return "CLR"
+	case RecordSchemaChange:
+		return "SCHEMA_CHANGE"
+	case RecordPadding:
+		return "PADDING"
 	default:
 		return "INVALID"
 	}
@@ -127,8 +140,9 @@ type Record struct {
 // [Length:4][Type:1][TxID:8][PrevLSN:8][TableLen:2][PageID:4][SlotID:2][DataLen:4][CRC:4]
 const HeaderSize = 4 + 1 + 8 + 8 + 2 + 4 + 2 + 4 + 4 // = 37 bytes
 
-// MaxRecordSize is the maximum size of a single WAL record.
-const MaxRecordSize = 64 * 1024 // 64KB
+// MaxRecordSize is the maximum size of a single WAL record. It leaves room for an
+// image of the largest page (64 KB).
+const MaxRecordSize = 128 * 1024
 
 // Errors
 var (

@@ -2,8 +2,10 @@
 package txn
 
 import (
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"sync"
-	"sync/atomic"
 )
 
 // TxID is a unique transaction identifier.
@@ -53,8 +55,23 @@ type Transaction struct {
 	State    TxState
 	Snapshot *Snapshot
 
+	// Writes lists the tuples changed by the statements now running, oldest
+	// first, so that a failed statement can be undone. Statements counts them.
+	// Only the goroutine running the transaction uses these.
+	Writes     []Write
+	Statements int
+
 	// mu protects State changes
 	mu sync.RWMutex
+}
+
+// Write records a change to one tuple.
+type Write struct {
+	Table   string
+	Page    uint32
+	Slot    uint16
+	Insert  bool // the tuple was inserted; otherwise its XMax was set
+	OldXMax TxID
 }
 
 // IsActive returns true if the transaction is still in progress.
@@ -134,162 +151,221 @@ func (h *MVCCHeader) IsDeleted() bool {
 
 // Manager handles transaction lifecycle and provides MVCC support.
 type Manager struct {
-	// nextTxID is the next transaction ID to assign (atomic).
-	nextTxID atomic.Uint64
+	// observe is told of every "start", "commit" and "abort"; see SetObserver.
+	observe func(event string)
 
-	// transactions tracks all active transactions.
-	transactions map[TxID]*Transaction
-
-	// mu protects the transactions map.
 	mu sync.RWMutex
 
+	// nextTxID is the next transaction ID to assign.
+	nextTxID TxID
+
+	// active holds the transactions still running.
+	active map[TxID]*Transaction
+
+	// committed has one bit per TxID, set if that transaction committed. A TxID
+	// that is neither set nor active was aborted, or was running at a crash.
+	committed []uint64
+
 	// oldestActive is the oldest transaction ID that might still be active.
-	// Used for garbage collection decisions.
 	oldestActive TxID
 }
 
 // NewManager creates a new transaction manager.
 func NewManager() *Manager {
-	m := &Manager{
-		transactions: make(map[TxID]*Transaction),
-		oldestActive: InvalidTxID,
+	return &Manager{
+		nextTxID: 2, // 0=invalid, 1=frozen
+		active:   make(map[TxID]*Transaction),
 	}
-	// Start TxID counter at 2 (0=invalid, 1=frozen)
-	m.nextTxID.Store(2)
-	return m
+}
+
+func (m *Manager) setCommitted(txid TxID) {
+	word := int(txid / 64)
+	if word >= len(m.committed) {
+		m.committed = append(m.committed, make([]uint64, word+1-len(m.committed))...)
+	}
+	m.committed[word] |= 1 << (txid % 64)
+}
+
+func (m *Manager) isCommitted(txid TxID) bool {
+	word := txid / 64
+	return word < TxID(len(m.committed)) && m.committed[word]&(1<<(txid%64)) != 0
+}
+
+// RestoreCommitted records transactions known to have committed before a
+// crash/restart, so GetState (and therefore MVCC visibility) treats their
+// writes as visible again. Intended to be called right after NewManager, from
+// crash recovery — see AUDIT_2026-10.md finding S1 and
+// pkg/wal.RecoveryStats.Winners.
+func (m *Manager) RestoreCommitted(txids map[TxID]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range txids {
+		m.setCommitted(id)
+	}
+}
+
+// RestoreNextTxID advances the next-transaction-ID counter to at least
+// min, so a transaction begun after recovery never reuses a TxID that
+// appeared in the WAL before the crash — reusing one could make a
+// brand-new transaction falsely "self-own" (or falsely match XMax
+// against) an old tuple via the xmin/xmax == currentTxID visibility
+// shortcuts. A no-op if the counter is already past min.
+func (m *Manager) RestoreNextTxID(min TxID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextTxID = max(m.nextTxID, min)
+}
+
+const statusMagic = "VDBTXN01"
+
+// SaveStatus returns which transactions committed and the next TxID, for
+// LoadStatus. Transactions still running count as not committed.
+func (m *Manager) SaveStatus() []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	data := make([]byte, 0, len(statusMagic)+8+len(m.committed)*8+4)
+	data = append(data, statusMagic...)
+	data = binary.LittleEndian.AppendUint64(data, uint64(m.nextTxID))
+	for _, word := range m.committed {
+		data = binary.LittleEndian.AppendUint64(data, word)
+	}
+	return binary.LittleEndian.AppendUint32(data, crc32.ChecksumIEEE(data))
+}
+
+// LoadStatus adds the state returned by an earlier SaveStatus.
+func (m *Manager) LoadStatus(data []byte) error {
+	body := len(data) - 4
+	head := len(statusMagic) + 8
+	if body < head || (body-head)%8 != 0 || string(data[:len(statusMagic)]) != statusMagic ||
+		crc32.ChecksumIEEE(data[:body]) != binary.LittleEndian.Uint32(data[body:]) {
+		return errors.New("transaction status is damaged")
+	}
+	m.RestoreNextTxID(TxID(binary.LittleEndian.Uint64(data[len(statusMagic):])))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := 0; head+i*8 < body; i++ {
+		word := binary.LittleEndian.Uint64(data[head+i*8:])
+		if i < len(m.committed) {
+			m.committed[i] |= word
+		} else {
+			m.committed = append(m.committed, word)
+		}
+	}
+	return nil
+}
+
+// SetObserver sets a function to call when a transaction starts or ends. It must
+// be set before the first one, and must not call the manager.
+func (m *Manager) SetObserver(observe func(event string)) {
+	m.observe = observe
 }
 
 // Begin starts a new transaction and returns it.
 func (m *Manager) Begin() *Transaction {
-	txid := TxID(m.nextTxID.Add(1) - 1)
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Build snapshot: collect all in-progress transactions
-	inProgress := make([]TxID, 0, len(m.transactions))
-	xmin := txid // Will be updated to oldest active
-	for id, tx := range m.transactions {
-		if tx.State == TxInProgress {
-			inProgress = append(inProgress, id)
-			if id < xmin {
-				xmin = id
-			}
-		}
-	}
+	// The ID is assigned and registered in one step. Otherwise a concurrent
+	// Begin could take a snapshot between the two that does not list it as
+	// running, and see its changes once it commits.
+	txid := m.nextTxID
+	m.nextTxID++
 
-	// If no active transactions, xmin = txid
-	if len(inProgress) == 0 {
-		xmin = txid
+	inProgress := make([]TxID, 0, len(m.active))
+	xmin := txid
+	for id := range m.active {
+		inProgress = append(inProgress, id)
+		xmin = min(xmin, id)
 	}
-
-	snapshot := NewSnapshot(xmin, txid+1, inProgress)
 
 	tx := &Transaction{
 		ID:       txid,
 		State:    TxInProgress,
-		Snapshot: snapshot,
+		Snapshot: NewSnapshot(xmin, txid+1, inProgress),
 	}
-
-	m.transactions[txid] = tx
-
-	// Update oldest active
-	if m.oldestActive == InvalidTxID || txid < m.oldestActive {
+	m.active[txid] = tx
+	if m.oldestActive == InvalidTxID {
 		m.oldestActive = txid
 	}
-
+	if m.observe != nil {
+		m.observe("start")
+	}
 	return tx
 }
 
 // Commit commits a transaction.
 func (m *Manager) Commit(txid TxID) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	tx, ok := m.transactions[txid]
-	if !ok {
-		return ErrTxNotFound
-	}
-
-	tx.mu.Lock()
-	defer tx.mu.Unlock()
-
-	if tx.State != TxInProgress {
-		return ErrTxNotActive
-	}
-
-	tx.State = TxCommitted
-	m.updateOldestActive()
-
-	return nil
+	return m.finish(txid, TxCommitted)
 }
 
 // Abort aborts a transaction.
 func (m *Manager) Abort(txid TxID) error {
+	return m.finish(txid, TxAborted)
+}
+
+func (m *Manager) finish(txid TxID, state TxState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	tx, ok := m.transactions[txid]
+	tx, ok := m.active[txid]
 	if !ok {
+		if txid > FrozenTxID && txid < m.nextTxID {
+			return ErrTxNotActive
+		}
 		return ErrTxNotFound
 	}
 
 	tx.mu.Lock()
-	defer tx.mu.Unlock()
+	tx.State = state
+	tx.mu.Unlock()
 
-	if tx.State != TxInProgress {
-		return ErrTxNotActive
+	if state == TxCommitted {
+		m.setCommitted(txid)
 	}
-
-	tx.State = TxAborted
-	m.updateOldestActive()
-
-	return nil
-}
-
-// GetTransaction returns a transaction by ID.
-func (m *Manager) GetTransaction(txid TxID) (*Transaction, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	tx, ok := m.transactions[txid]
-	return tx, ok
-}
-
-// GetState returns the state of a transaction.
-func (m *Manager) GetState(txid TxID) TxState {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	// Special cases
-	if txid == InvalidTxID {
-		return TxAborted
-	}
-	if txid == FrozenTxID {
-		return TxCommitted
-	}
-
-	tx, ok := m.transactions[txid]
-	if !ok {
-		// Unknown transaction - treat as aborted for visibility purposes
-		// In a real DB, we'd check the commit log
-		return TxAborted
-	}
-	tx.mu.RLock()
-	defer tx.mu.RUnlock()
-	return tx.State
-}
-
-// updateOldestActive recalculates the oldest active transaction.
-// Must be called with m.mu held.
-func (m *Manager) updateOldestActive() {
-	m.oldestActive = InvalidTxID
-	for id, tx := range m.transactions {
-		if tx.State == TxInProgress {
+	delete(m.active, txid)
+	if m.oldestActive == txid {
+		m.oldestActive = InvalidTxID
+		for id := range m.active {
 			if m.oldestActive == InvalidTxID || id < m.oldestActive {
 				m.oldestActive = id
 			}
 		}
 	}
+	if m.observe != nil {
+		if state == TxCommitted {
+			m.observe("commit")
+		} else {
+			m.observe("abort")
+		}
+	}
+	return nil
+}
+
+// GetTransaction returns a running transaction by ID.
+func (m *Manager) GetTransaction(txid TxID) (*Transaction, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tx, ok := m.active[txid]
+	return tx, ok
+}
+
+// GetState returns the state of a transaction. Unknown transactions count as
+// aborted.
+func (m *Manager) GetState(txid TxID) TxState {
+	if txid == FrozenTxID {
+		return TxCommitted
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if _, ok := m.active[txid]; ok {
+		return TxInProgress
+	}
+	if m.isCommitted(txid) {
+		return TxCommitted
+	}
+	return TxAborted
 }
 
 // OldestActiveTxID returns the oldest active transaction ID.
@@ -300,28 +376,33 @@ func (m *Manager) OldestActiveTxID() TxID {
 	return m.oldestActive
 }
 
+// VacuumHorizon returns a TxID such that every running transaction sees the
+// changes of every committed transaction before it. A row whose delete
+// committed before the horizon is invisible to all, now and from now on.
+func (m *Manager) VacuumHorizon() TxID {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	horizon := m.nextTxID
+	for _, tx := range m.active {
+		horizon = min(horizon, tx.Snapshot.XMin)
+	}
+	return horizon
+}
+
 // ActiveCount returns the number of active transactions.
 func (m *Manager) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	count := 0
-	for _, tx := range m.transactions {
-		if tx.State == TxInProgress {
-			count++
-		}
-	}
-	return count
+	return len(m.active)
 }
 
 // GetActiveTransactions returns all active transactions.
 func (m *Manager) GetActiveTransactions() []*Transaction {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var active []*Transaction
-	for _, tx := range m.transactions {
-		if tx.State == TxInProgress {
-			active = append(active, tx)
-		}
+	active := make([]*Transaction, 0, len(m.active))
+	for _, tx := range m.active {
+		active = append(active, tx)
 	}
 	return active
 }

@@ -43,6 +43,28 @@ type RecoveryStats struct {
 
 	// LosersCount is the number of uncommitted transactions rolled back
 	LosersCount int
+
+	// TornBytes is the size of the incomplete record removed from the end
+	// of the WAL, or 0 if the log ended cleanly.
+	TornBytes int64
+
+	// Winners is the set of transactions that committed before the crash.
+	// Added for AUDIT_2026-10.md finding S1: a durable engine's
+	// txn.Manager is purely in-memory and starts empty on every restart,
+	// so without this, committed rows from before the crash become
+	// invisible to new queries. StartRecovery uses this to restore
+	// txn.Manager's state after the catalog/storage redo is applied.
+	Winners map[txn.TxID]bool
+
+	// Seen holds every transaction that has a record in the WAL.
+	Seen map[txn.TxID]bool
+
+	// MaxTxID is the highest transaction ID observed during analysis
+	// (winner, loser, or still-active), so the restored txn.Manager's ID
+	// counter can be advanced past it and avoid reusing an old TxID for a
+	// new post-restart transaction (which would make it falsely "own" an
+	// old tuple via the xmin-self-ownership visibility shortcut).
+	MaxTxID txn.TxID
 }
 
 // NewRecovery creates a new recovery instance.
@@ -69,8 +91,14 @@ func (r *Recovery) SetUndoHandler(handler func(rec *Record) error) {
 func (r *Recovery) Recover() (*RecoveryStats, error) {
 	r.stats = RecoveryStats{}
 
+	torn, err := r.wal.RepairTail()
+	if err != nil {
+		return nil, fmt.Errorf("repair wal: %w", err)
+	}
+	r.stats.TornBytes = torn
+
 	// Phase 1: Analysis
-	startLSN, activeTxns, winners, losers, err := r.analysis()
+	startLSN, activeTxns, winners, losers, maxTxID, err := r.analysis()
 	if err != nil {
 		return nil, fmt.Errorf("analysis phase: %w", err)
 	}
@@ -78,6 +106,8 @@ func (r *Recovery) Recover() (*RecoveryStats, error) {
 	r.stats.CheckpointLSN = startLSN
 	r.stats.WinnersCount = len(winners)
 	r.stats.LosersCount = len(losers)
+	r.stats.Winners = winners
+	r.stats.MaxTxID = maxTxID
 
 	// Phase 2: Redo
 	if err := r.redo(startLSN, activeTxns); err != nil {
@@ -88,41 +118,77 @@ func (r *Recovery) Recover() (*RecoveryStats, error) {
 	if err := r.undo(losers); err != nil {
 		return nil, fmt.Errorf("undo phase: %w", err)
 	}
+	if err := r.logAborts(losers); err != nil {
+		return nil, fmt.Errorf("log aborts: %w", err)
+	}
 
 	return &r.stats, nil
 }
 
+// logAborts records that the losers are finished. Without this, every later
+// recovery would find them unfinished and undo them again, over the top of
+// changes committed since.
+func (r *Recovery) logAborts(losers map[txn.TxID]bool) error {
+	if len(losers) == 0 {
+		return nil
+	}
+	for txid := range losers {
+		if _, err := r.wal.Append(NewAbortRecord(uint64(txid), InvalidLSN)); err != nil {
+			return err
+		}
+	}
+	return r.wal.Flush()
+}
+
 // analysis is the first phase of recovery.
-// It scans the WAL from the last checkpoint to determine:
+// It scans the whole WAL to determine:
 // - Which transactions committed (winners)
 // - Which transactions were in-progress and need rollback (losers)
-func (r *Recovery) analysis() (startLSN LSN, activeTxns map[txn.TxID]LSN, winners, losers map[txn.TxID]bool, err error) {
+//
+// Only redo may start at the last checkpoint. The WAL is the sole record of
+// which transactions committed, and tuples written before the checkpoint still
+// need that answer to be visible. Before a checkpoint truncates the WAL it saves
+// the status of earlier transactions; see Checkpointer.SetStatusSaver.
+func (r *Recovery) analysis() (startLSN LSN, activeTxns map[txn.TxID]LSN, winners, losers map[txn.TxID]bool, maxTxID txn.TxID, err error) {
 	// Find last checkpoint
-	checkpointLSN, checkpointActive, err := FindLastCheckpoint(r.wal)
+	checkpointLSN, _, err := FindLastCheckpoint(r.wal)
 	if err != nil {
-		return 0, nil, nil, nil, err
+		return 0, nil, nil, nil, 0, err
 	}
 
-	// Start from checkpoint or beginning of WAL
+	// Redo starts from the checkpoint or beginning of WAL
 	if checkpointLSN != InvalidLSN {
 		startLSN = checkpointLSN
 	} else {
 		startLSN = 0
 	}
 
-	// Initialize active transactions from checkpoint
+	r.stats.Seen = make(map[txn.TxID]bool)
 	activeTxns = make(map[txn.TxID]LSN)
-	for _, info := range checkpointActive {
-		activeTxns[info.TxID] = info.LastLSN
-	}
-
 	winners = make(map[txn.TxID]bool)
 	losers = make(map[txn.TxID]bool)
 
-	// Scan from checkpoint to end, tracking transaction status
-	err = r.wal.Iterate(startLSN, func(rec *Record) error {
+	// maxTxID (named return) tracks the highest TxID seen on ANY record,
+	// independent of winners/losers/activeTxns — a transaction that
+	// aborted is removed from activeTxns by the RecordAbort case below
+	// and never appears in winners either, so deriving the max solely
+	// from those three maps would miss it. Missing it is a real bug, not
+	// just an undercount: RestoreNextTxID would then advance the
+	// next-TxID counter to one past the highest *surviving* ID instead of
+	// the highest *ever used* one, letting a post-restart transaction be
+	// assigned the exact same TxID an aborted transaction already used —
+	// which, via the xmin-self-ownership visibility shortcut, would make
+	// the new transaction falsely see the old, supposedly-rolled-back
+	// tuple. (Caught by TestDurableRollbackDiscardedOnReopen regressing
+	// when this was first derived from winners/losers/activeTxns alone.)
+
+	err = r.wal.Iterate(0, func(rec *Record) error {
 		r.stats.RecordsAnalyzed++
 		txid := txn.TxID(rec.TxID)
+		r.stats.Seen[txid] = true
+		if txid > maxTxID {
+			maxTxID = txid
+		}
 
 		switch rec.Type {
 		case RecordBegin:
@@ -143,7 +209,7 @@ func (r *Recovery) analysis() (startLSN LSN, activeTxns map[txn.TxID]LSN, winner
 	})
 
 	if err != nil {
-		return 0, nil, nil, nil, err
+		return 0, nil, nil, nil, 0, err
 	}
 
 	// Any transaction still in activeTxns is a loser (needs undo)
@@ -151,7 +217,7 @@ func (r *Recovery) analysis() (startLSN LSN, activeTxns map[txn.TxID]LSN, winner
 		losers[txid] = true
 	}
 
-	return startLSN, activeTxns, winners, losers, nil
+	return startLSN, activeTxns, winners, losers, maxTxID, nil
 }
 
 // redo is the second phase of recovery.
@@ -165,7 +231,7 @@ func (r *Recovery) redo(startLSN LSN, _ map[txn.TxID]LSN) error {
 
 	return r.wal.Iterate(startLSN, func(rec *Record) error {
 		switch rec.Type {
-		case RecordInsert, RecordDelete, RecordUpdate:
+		case RecordInsert, RecordDelete, RecordUpdate, RecordPageWrite:
 			r.stats.RecordsRedone++
 			if err := r.redoHandler(rec); err != nil {
 				return fmt.Errorf("redo record at LSN %d: %w", rec.LSN, err)
@@ -230,7 +296,7 @@ func RecoverWithHandlers(
 // AnalyzeOnly performs only the analysis phase without redo/undo.
 // Useful for diagnostics and testing.
 func (r *Recovery) AnalyzeOnly() (*AnalysisResult, error) {
-	startLSN, activeTxns, winners, losers, err := r.analysis()
+	startLSN, activeTxns, winners, losers, maxTxID, err := r.analysis()
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +306,7 @@ func (r *Recovery) AnalyzeOnly() (*AnalysisResult, error) {
 		ActiveTxns: activeTxns,
 		Winners:    winners,
 		Losers:     losers,
+		MaxTxID:    maxTxID,
 	}, nil
 }
 
@@ -247,6 +314,9 @@ func (r *Recovery) AnalyzeOnly() (*AnalysisResult, error) {
 type AnalysisResult struct {
 	// StartLSN is where redo should begin
 	StartLSN LSN
+
+	// MaxTxID is the highest transaction ID observed during analysis.
+	MaxTxID txn.TxID
 
 	// ActiveTxns maps TxID to their last LSN
 	ActiveTxns map[txn.TxID]LSN

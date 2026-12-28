@@ -36,7 +36,7 @@ func TestE2E_BackupArchiveRestore(t *testing.T) {
 	}
 
 	// Setup WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatalf("Failed to create WAL dir: %v", err)
 	}
@@ -151,11 +151,22 @@ func TestE2E_BackupArchiveRestore(t *testing.T) {
 		t.Fatalf("Failed to read restored data: %v", err)
 	}
 
-	// Should have the initial data (from backup)
-	if len(restoredData) == 0 {
-		t.Error("Restored data is empty")
+	// Should have exactly the initial data (from the base backup, taken
+	// before the post-backup WAL records and the users.dat rewrite) — not
+	// just non-empty. AUDIT_2026-10.md finding T1.
+	if string(restoredData) != string(initialData) {
+		t.Errorf("Restored data mismatch: got %q, want %q", restoredData, initialData)
 	}
-	t.Logf("  Restored data size: %d bytes", len(restoredData))
+
+	// No PITR was requested (restoreOpts has neither TargetLSN nor
+	// TargetTime), so Restore must report the base backup's own EndLSN
+	// and apply zero WAL segments, not silently replay something.
+	if result.RestoredLSN != meta.EndLSN {
+		t.Errorf("expected RestoredLSN %d (base backup's EndLSN, no PITR requested), got %d", meta.EndLSN, result.RestoredLSN)
+	}
+	if result.WALSegmentsApplied != 0 {
+		t.Errorf("expected 0 WAL segments applied (no PITR requested), got %d", result.WALSegmentsApplied)
+	}
 
 	// Check meta.json
 	restoredMeta, err := os.ReadFile(filepath.Join(restoreDir, "meta.json"))
@@ -185,6 +196,22 @@ func TestE2E_BackupArchiveRestore(t *testing.T) {
 	t.Logf("  Restored LSN: %d", result.RestoredLSN)
 }
 
+// logInserts appends records and returns the LSN of the last one.
+func logInserts(t *testing.T, w *wal.WAL, n int) uint64 {
+	t.Helper()
+	var last wal.LSN
+	for i := 0; i < n; i++ {
+		var err error
+		last, err = w.AppendAndFlush(&wal.Record{
+			Type: wal.RecordInsert, TxID: uint64(100 + i), TableName: "test", Data: []byte("after backup"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return uint64(last)
+}
+
 // TestE2E_PITRWithTargetLSN tests point-in-time recovery to a specific LSN.
 func TestE2E_PITRWithTargetLSN(t *testing.T) {
 	dataDir := t.TempDir()
@@ -199,7 +226,7 @@ func TestE2E_PITRWithTargetLSN(t *testing.T) {
 	}
 
 	// Setup WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +265,9 @@ func TestE2E_PITRWithTargetLSN(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The second record starts at the target, so only the first is restored.
+	targetLSN := logInserts(t, walMgr, 2)
+
 	// Archive WAL
 	archiver, err := NewArchiver(cfg, walDir, walMgr)
 	if err != nil {
@@ -250,7 +280,6 @@ func TestE2E_PITRWithTargetLSN(t *testing.T) {
 	_ = walMgr.Close()
 
 	// Restore with target LSN
-	targetLSN := meta.EndLSN
 	backupPath := filepath.Join(backupDir, meta.ID+".tar.gz")
 
 	result, err := mgr.Restore(RestoreOptions{
@@ -263,7 +292,22 @@ func TestE2E_PITRWithTargetLSN(t *testing.T) {
 		t.Fatalf("PITR restore failed: %v", err)
 	}
 
-	t.Logf("PITR to LSN %d completed, restored LSN: %d", targetLSN, result.RestoredLSN)
+	// AUDIT_2026-10.md finding T1: this was a t.Logf with no comparison,
+	// so it couldn't catch replayWALForPITR's real bug of under-crediting
+	// the segment that reaches the target (fixed alongside this test —
+	// see the same finding's follow-up note in restore.go).
+	if result.RestoredLSN != targetLSN {
+		t.Errorf("expected RestoredLSN %d, got %d", targetLSN, result.RestoredLSN)
+	}
+	if result.WALSegmentsApplied != 1 {
+		t.Errorf("expected 1 WAL segment applied, got %d", result.WALSegmentsApplied)
+	}
+
+	// The restored WAL file must actually be on disk for the restored
+	// instance's own crash recovery to replay.
+	if _, err := os.Stat(filepath.Join(restoreDir, "wal.log")); err != nil {
+		t.Errorf("expected restored wal.log to exist: %v", err)
+	}
 }
 
 // TestE2E_PITRWithTargetTime tests point-in-time recovery to a specific time.
@@ -280,7 +324,7 @@ func TestE2E_PITRWithTargetTime(t *testing.T) {
 	}
 
 	// Setup WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -318,6 +362,9 @@ func TestE2E_PITRWithTargetTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	logInserts(t, walMgr, 2)
+	end := uint64(walMgr.CurrentLSN())
 
 	// Archive WAL
 	archiver, err := NewArchiver(cfg, walDir, walMgr)
@@ -344,7 +391,15 @@ func TestE2E_PITRWithTargetTime(t *testing.T) {
 		t.Fatalf("PITR restore failed: %v", err)
 	}
 
-	t.Logf("PITR to time %v completed, restored LSN: %d", targetTime, result.RestoredLSN)
+	// AUDIT_2026-10.md finding T1: this was a t.Logf with no comparison.
+	// targetTime is an hour in the future, so the one archived segment is
+	// well within range and must be applied.
+	if result.WALSegmentsApplied != 1 {
+		t.Errorf("expected 1 WAL segment applied, got %d", result.WALSegmentsApplied)
+	}
+	if result.RestoredLSN != end {
+		t.Errorf("expected RestoredLSN %d, got %d", end, result.RestoredLSN)
+	}
 }
 
 // TestE2E_MultipleArchivesRestore tests restoring with multiple WAL archives.
@@ -361,7 +416,7 @@ func TestE2E_MultipleArchivesRestore(t *testing.T) {
 	}
 
 	// Setup WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -377,6 +432,18 @@ func TestE2E_MultipleArchivesRestore(t *testing.T) {
 	}
 
 	mgr, err := NewManager(cfg, dataDir, walMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Base backup first, so the batches written and archived below are
+	// genuinely "WAL activity after the backup" that PITR needs to
+	// replay — AUDIT_2026-10.md finding T1: the original test created the
+	// backup *after* all the archiving and never set TargetLSN/TargetTime
+	// on the restore, so it took the no-PITR branch in Restore() and
+	// WALSegmentsApplied was always 0 by construction; the archives it
+	// built were never actually used by anything.
+	meta, err := mgr.CreateBaseBackup("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,31 +474,35 @@ func TestE2E_MultipleArchivesRestore(t *testing.T) {
 		}
 	}
 
-	// Create backup after all writes
-	meta, err := mgr.CreateBaseBackup("")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	_ = walMgr.Close()
 
-	// Verify multiple archives exist
+	// Verify multiple archives exist.
 	segments, err := archiver.ListArchivedSegments()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Created %d WAL archives", len(segments))
+	if len(segments) != 3 {
+		t.Fatalf("expected 3 WAL archives (one per batch), got %d", len(segments))
+	}
 
-	// Restore
+	// Restore to the end of the archive, so all 3 archived segments are needed
+	// and must be applied.
+	targetLSN := segments[len(segments)-1].LSN
 	backupPath := filepath.Join(backupDir, meta.ID+".tar.gz")
 	result, err := mgr.Restore(RestoreOptions{
 		BaseBackupPath: backupPath,
 		TargetDir:      restoreDir,
 		ArchiveDir:     archiveDir,
+		TargetLSN:      &targetLSN,
 	})
 	if err != nil {
 		t.Fatalf("Restore failed: %v", err)
 	}
 
-	t.Logf("Restored with %d WAL segments applied", result.WALSegmentsApplied)
+	if result.WALSegmentsApplied != 3 {
+		t.Errorf("expected all 3 WAL segments applied, got %d", result.WALSegmentsApplied)
+	}
+	if result.RestoredLSN != segments[len(segments)-1].LSN {
+		t.Errorf("expected RestoredLSN %d (the last segment's), got %d", segments[len(segments)-1].LSN, result.RestoredLSN)
+	}
 }

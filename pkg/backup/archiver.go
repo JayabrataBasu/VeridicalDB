@@ -1,8 +1,8 @@
 package backup
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +20,7 @@ type Archiver struct {
 
 	config *Config
 	walDir string
-	walMgr *wal.WAL
+	walMgr *wal.WAL // nil if another process may have the log open
 
 	// running indicates if the archiver is active
 	running bool
@@ -31,9 +31,14 @@ type Archiver struct {
 
 	// lastArchivedLSN tracks the last archived position
 	lastArchivedLSN uint64
+
+	// gap is set when records were removed from the log before being archived.
+	gap bool
 }
 
-// NewArchiver creates a new WAL archiver.
+// NewArchiver creates a new WAL archiver for the log in the data directory
+// walDir. Pass the open log as walMgr if this process has it open, or nil. The
+// log itself is only read.
 func NewArchiver(config *Config, walDir string, walMgr *wal.WAL) (*Archiver, error) {
 	if config == nil {
 		config = DefaultConfig()
@@ -100,31 +105,55 @@ func (a *Archiver) archiveLoop(interval time.Duration) {
 	}
 }
 
-// ArchiveCurrentWAL archives the current WAL state.
-// This creates a snapshot of the WAL for backup purposes.
+// ArchiveCurrentWAL copies the records logged since the last call, by this
+// process or another, into a new segment. The first call also makes the server
+// keep records until they are archived; see wal.ArchiveStateFile.
 func (a *Archiver) ArchiveCurrentWAL() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	// Flush WAL to ensure all data is on disk
-	if err := a.walMgr.Flush(); err != nil {
-		return fmt.Errorf("flush wal: %w", err)
+	if a.walMgr != nil {
+		if err := a.walMgr.Flush(); err != nil {
+			return fmt.Errorf("flush wal: %w", err)
+		}
 	}
 
-	currentLSN := uint64(a.walMgr.CurrentLSN())
-	if currentLSN <= a.lastArchivedLSN {
+	it, err := a.openUnarchived()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+
+	start := it.LSN()
+	a.lastArchivedLSN = uint64(start)
+	partial := filepath.Join(a.config.ArchiveDir, fmt.Sprintf("wal_from_%016x", start))
+	seg, err := wal.CreateSegment(partial, start)
+	if err != nil {
+		return fmt.Errorf("create segment: %w", err)
+	}
+	defer seg.Discard()
+	for {
+		rec, err := it.Next()
+		if err != nil {
+			return fmt.Errorf("read wal: %w", err)
+		}
+		if rec == nil {
+			break
+		}
+		if err := seg.Write(rec); err != nil {
+			return fmt.Errorf("write segment: %w", err)
+		}
+	}
+	end := seg.Next()
+	if end == start {
 		return nil // Nothing new to archive
 	}
 
-	// Create archive filename with timestamp and LSN
-	timestamp := time.Now().Format("20060102_150405")
-	archiveName := fmt.Sprintf("wal_%s_%016x.log", timestamp, currentLSN)
+	now := time.Now()
+	archiveName := fmt.Sprintf("wal_%s_%016x.log", now.Format("20060102_150405"), end)
 	archivePath := filepath.Join(a.config.ArchiveDir, archiveName)
-
-	// Copy WAL file to archive
-	walPath := filepath.Join(a.walDir, "wal.log")
-	if err := copyFile(walPath, archivePath); err != nil {
-		return fmt.Errorf("copy wal: %w", err)
+	if err := seg.Finish(archivePath); err != nil {
+		return fmt.Errorf("write segment: %w", err)
 	}
 
 	// Execute archive command if configured
@@ -135,15 +164,60 @@ func (a *Archiver) ArchiveCurrentWAL() error {
 	}
 
 	// Write metadata for this archive segment
-	metaPath := archivePath + ".meta"
-	meta := fmt.Sprintf("lsn=%d\ntimestamp=%s\nprev_lsn=%d\n",
-		currentLSN, time.Now().Format(time.RFC3339), a.lastArchivedLSN)
-	if err := os.WriteFile(metaPath, []byte(meta), 0644); err != nil {
+	meta := fmt.Sprintf("lsn=%d\ntimestamp=%s\nprev_lsn=%d\n", end, now.Format(time.RFC3339), start)
+	if err := os.WriteFile(archivePath+".meta", []byte(meta), 0644); err != nil {
 		return fmt.Errorf("write meta: %w", err)
 	}
 
-	a.lastArchivedLSN = currentLSN
+	// Only now may the server discard these records.
+	if err := wal.SetArchivedLSN(a.walDir, end); err != nil {
+		return fmt.Errorf("record archived position: %w", err)
+	}
+	a.lastArchivedLSN = uint64(end)
 	return nil
+}
+
+// openUnarchived opens the log at the first record not yet archived.
+func (a *Archiver) openUnarchived() (*wal.Iterator, error) {
+	path := filepath.Join(a.walDir, wal.FileName)
+	archived, archiving, err := wal.ArchivedLSN(a.walDir)
+	if err != nil {
+		return nil, err
+	}
+	var claimed wal.LSN // by this call; losing it leaves no gap between segments
+	for {
+		if archiving {
+			it, err := wal.OpenReader(path, archived)
+			if !errors.Is(err, wal.ErrInvalidLSN) {
+				return it, err
+			}
+		}
+		it, err := wal.OpenReader(path, 0)
+		if err != nil {
+			return nil, err
+		}
+		base := it.Base()
+		_ = it.Close()
+		if archiving && archived >= base {
+			return nil, fmt.Errorf("the log ends before LSN %d, which was already archived; if it was replaced, remove %s",
+				archived, filepath.Join(a.walDir, wal.ArchiveStateFile))
+		}
+		a.gap = a.gap || archiving && archived != claimed
+		// Claim the records before copying them, so that a checkpoint does not
+		// remove them. One may just have done so; then look again.
+		if err := wal.SetArchivedLSN(a.walDir, base); err != nil {
+			return nil, fmt.Errorf("record archived position: %w", err)
+		}
+		archived, archiving, claimed = base, true, base
+	}
+}
+
+// Gap reports whether records are missing between the last segment and the one
+// before it. Backups from before the gap cannot be rolled forward past it.
+func (a *Archiver) Gap() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.gap
 }
 
 func (a *Archiver) executeArchiveCommand(path, filename string) error {
@@ -278,25 +352,4 @@ func (a *Archiver) LastArchivedLSN() uint64 {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.lastArchivedLSN
-}
-
-// copyFile copies a file from src to dst.
-func copyFile(src, dst string) error {
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcFile.Close() }()
-
-	dstFile, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dstFile.Close() }()
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		return err
-	}
-
-	return dstFile.Sync()
 }

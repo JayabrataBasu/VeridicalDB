@@ -1,8 +1,11 @@
 package planner
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
@@ -25,6 +28,7 @@ import (
 // - Join ordering
 type Planner struct {
 	idxMgr         *btree.IndexManager
+	schema         *catalog.Schema // of the table; nil if not known
 	statsMgr       *stats.StatsManager
 	useStats       bool    // Enable/disable cost-based optimization
 	bufferHitRatio float64 // Dynamic buffer pool hit ratio (0.0-1.0)
@@ -115,6 +119,9 @@ type ExecutionPlan struct {
 
 // Plan creates an execution plan for a SELECT statement using cost-based optimization.
 func (p *Planner) Plan(stmt *ast.SelectStmt, tableMeta *catalog.TableMeta) *ExecutionPlan {
+	if tableMeta != nil {
+		p.schema = tableMeta.Schema
+	}
 	// Generate candidate plans
 	candidatePlans := p.generateCandidatePlans(stmt, tableMeta)
 
@@ -170,13 +177,14 @@ func (p *Planner) generateIndexPlans(stmt *ast.SelectStmt, tableMeta *catalog.Ta
 	var plans []*ExecutionPlan
 
 	// Find all index opportunities
-	indexInfos := p.findAllIndexesForCondition(stmt.TableName, stmt.Where, tableMeta.Schema)
+	indexInfos := p.findAllIndexesForCondition(tableMeta.QualifiedName(), stmt.Where, tableMeta.Schema)
 
 	for _, indexInfo := range indexInfos {
+		_, indexName := catalog.SplitQualified(indexInfo.IndexName)
 		plan := &ExecutionPlan{
 			Type:           PlanIndexScan,
 			TableName:      stmt.TableName,
-			IndexName:      indexInfo.IndexName,
+			IndexName:      indexName,
 			IndexCol:       indexInfo.Column,
 			ScanKey:        indexInfo.Key,
 			ScanOp:         indexInfo.Op,
@@ -623,8 +631,8 @@ func (p *Planner) matchRangeToIndex(tableName string, expr *ast.BinaryExpr, _ *c
 	for _, meta := range indexes {
 		// For now, only single-column indexes
 		if len(meta.Columns) == 1 && strings.EqualFold(meta.Columns[0], colName) {
-			key, err := EncodeValueForIndex(literal.Value)
-			if err == nil {
+			key, ok := IndexKey(p.schema, colName, literal.Value)
+			if ok {
 				return &IndexInfo{
 					IndexName: meta.Name,
 					Key:       key,
@@ -681,8 +689,8 @@ func (p *Planner) matchEqualityToIndex(tableName string, expr *ast.BinaryExpr, _
 	for _, meta := range indexes {
 		// For now, only single-column indexes
 		if len(meta.Columns) == 1 && strings.EqualFold(meta.Columns[0], colName) {
-			key, err := EncodeValueForIndex(literal.Value)
-			if err == nil {
+			key, ok := IndexKey(p.schema, colName, literal.Value)
+			if ok {
 				return &IndexInfo{
 					IndexName: meta.Name,
 					Key:       key,
@@ -710,6 +718,40 @@ func (plan *ExecutionPlan) Explain() string {
 	}
 }
 
+// IndexKey returns the index key of the values of a column that equal v. It
+// returns false if there is no such key: the index is of no use then. Without a
+// schema, v is taken to have the column's type.
+func IndexKey(schema *catalog.Schema, column string, v catalog.Value) ([]byte, bool) {
+	if v.IsNull {
+		return nil, false
+	}
+	if schema != nil {
+		col, _ := schema.ColumnByName(column)
+		if col == nil {
+			return nil, false
+		}
+		switch {
+		case col.Type == v.Type:
+		case col.Type == catalog.TypeFloat64 && v.Type == catalog.TypeInt32:
+			v = catalog.NewFloat64(float64(v.Int32))
+		case col.Type == catalog.TypeFloat64 && v.Type == catalog.TypeInt64:
+			v = catalog.NewFloat64(float64(v.Int64))
+		case (col.Type == catalog.TypeInt32 || col.Type == catalog.TypeInt64) &&
+			(v.Type == catalog.TypeInt32 || v.Type == catalog.TypeInt64): // same encoding
+		case col.Type == catalog.TypeDate && v.Type == catalog.TypeText:
+			d, err := time.Parse("2006-01-02", v.Text)
+			if err != nil {
+				return nil, false
+			}
+			v = catalog.NewDate(d)
+		default:
+			return nil, false
+		}
+	}
+	key, err := EncodeValueForIndex(v)
+	return key, err == nil
+}
+
 // EncodeValueForIndex encodes a catalog.Value for use as an index key.
 func EncodeValueForIndex(v catalog.Value) ([]byte, error) {
 	if v.IsNull {
@@ -728,6 +770,20 @@ func EncodeValueForIndex(v catalog.Value) ([]byte, error) {
 		return []byte{0}, nil
 	case catalog.TypeText:
 		return append([]byte{0x01}, []byte(v.Text)...), nil
+	case catalog.TypeDate:
+		return btree.EncodeIntKey(v.Date.Unix()), nil
+	case catalog.TypeTimestamp:
+		return btree.EncodeIntKey(v.Timestamp.UnixNano()), nil
+	case catalog.TypeFloat64:
+		// The bits of a float sort like the float itself, except that negative
+		// ones sort in reverse and after the others.
+		bits := math.Float64bits(v.Float64 + 0) // + 0 turns -0 into 0
+		if bits>>63 != 0 {
+			bits = ^bits
+		} else {
+			bits |= 1 << 63
+		}
+		return binary.BigEndian.AppendUint64(nil, bits), nil
 	default:
 		return nil, fmt.Errorf("unsupported type for index: %v", v.Type)
 	}

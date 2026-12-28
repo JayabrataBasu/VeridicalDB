@@ -20,6 +20,11 @@ func buildSystemCatalog(app *Model) *observability.SystemCatalog {
 
 	session := app.GetSession()
 	sc := observability.NewSystemCatalog(nil, nil, session.Catalog())
+	if s, ok := session.(interface {
+		Statistics() *observability.Statistics
+	}); ok && s.Statistics() != nil {
+		sc.SetStatistics(s.Statistics())
+	}
 	if provider := session.ShardMetricsProvider(); provider != nil {
 		sc.SetShardMetricsProvider(provider)
 	}
@@ -42,6 +47,10 @@ func NewDatabaseBrowserAdapter(app *Model, width, height int) *DatabaseBrowserAd
 
 // Init implements Screen interface
 func (d *DatabaseBrowserAdapter) Init() tea.Cmd {
+	// The current database and its tables may have changed since the last visit.
+	if sc := buildSystemCatalog(d.app); sc != nil {
+		d.browser.SetSystemCatalog(sc)
+	}
 	return d.browser.Init()
 }
 

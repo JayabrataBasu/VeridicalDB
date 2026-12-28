@@ -14,23 +14,30 @@ This roadmap captures high-value items to bring VeridicalDB closer to PostgreSQL
 
 ## Ranked roadmap (top-level overview) ✅
 
-| Rank | Feature | Priority | Difficulty | Suggested start points |
-|------|---------|----------|------------|------------------------|
-| 1 | Strong authentication (bcrypt/Argon2) + remove default admin (`admin/admin`) | High | Small | `pkg/auth/auth.go`, `pkg/cli/repl.go` |
-| 2 | CI + tests + lint + coverage automation | High | Small | Add `.github/workflows/*` to run `go test`, `go vet`, `golangci-lint` |
-| 3 | TLS support for `pgwire` (client TLS) | High | Medium | `pkg/pgwire/server.go`, `pkg/pgwire/protocol.go` |
-| 4 | Backup & PITR (logical basebackup + WAL retention & restore docs) | High | Large | `pkg/wal/*`, `cmd/veridicaldb` |
-| 5 | pgwire extended protocol completion (parameter substitution, CancelRequest, portal row-limits) | High | Medium | `pkg/pgwire/server.go` |
-| 6 | Autovacuum / MVCC GC & compaction | High | Medium | `pkg/txn`, `pkg/catalog/mvcc_table_manager.go` |
-| 7 | Observability: Prometheus metrics + EXPLAIN ANALYZE + pprof | Medium | Small | `pkg/observability/*`, add metrics in hot paths (`pkg/sql`, `pkg/wal`) |
-| 8 | Query optimizer improvements: stats, ANALYZE, histograms | Medium | Large | `pkg/sql/planner.go`, statistics storage in `pkg/catalog` |
-| 9 | Logical replication (pub/sub, logical decoding) | Medium | Large | `pkg/replication`, `pkg/wal` |
-| 10 | Advanced index types: GIN (for JSON/FTS), GiST | Medium | Large | `pkg/btree` (new packages) and `pkg/fts` |
-| 11 | Materialized views + refresh support | Medium | Medium | `pkg/sql` (planner/executor), `pkg/catalog` |
-| 12 | Extension system (pluggable modules/FDW) | Low | Large | `pkg/extensions` (new) |
-| 13 | Prepared transactions (two-phase commit) | Low | Medium | `pkg/txn`, `pkg/wal` |
-| 14 | Parallel query / vectorized execution | Low | Large | `pkg/sql` (executor) |
-| 15 | Rich types (arrays, ranges, geo) & JSON enhancements | Low | Medium | `pkg/sql/ast.go`, `pkg/catalog/types.go` |
+| Rank | Feature | Priority | Difficulty | Suggested start points | Status |
+|------|---------|----------|------------|-------------------------|--------|
+| 1 | Strong authentication (bcrypt/Argon2) + remove default admin (`admin/admin`) | High | Small | `pkg/auth/auth.go`, `pkg/cli/repl.go` | ✅ Completed — password hashing + a random generated default-admin password since the original pass; network-level *enforcement* (pgwire actually checking the password, GRANT/REVOKE actually gating DML) was a separate, critical gap closed in item 20 below |
+| 2 | CI + tests + lint + coverage automation | High | Small | Add `.github/workflows/*` to run `go test`, `go vet`, `golangci-lint` | ✅ Completed |
+| 3 | TLS support for `pgwire` (client TLS) | High | Medium | `pkg/pgwire/server.go`, `pkg/pgwire/protocol.go` | ✅ Completed |
+| 4 | Backup & PITR (logical basebackup + WAL retention & restore docs) | High | Large | `pkg/wal/*`, `cmd/veridicaldb` | ✅ Completed |
+| 5 | pgwire extended protocol completion (parameter substitution, CancelRequest, portal row-limits) | High | Medium | `pkg/pgwire/server.go` | ✅ Completed |
+| 6 | Autovacuum / MVCC GC & compaction | High | Medium | `pkg/txn`, `pkg/catalog/mvcc_table_manager.go` | ✅ Completed — background daemon, CLI (`veridicaldb vacuum run`), and SQL `VACUUM [FULL] [table]` all work |
+| 7 | Observability: Prometheus metrics + EXPLAIN ANALYZE + pprof | Medium | Small | `pkg/observability/*`, add metrics in hot paths (`pkg/sql`, `pkg/wal`) | ✅ Completed — see item 7 detail below (vacuum/backup metrics composition is a small follow-up) |
+| 8 | Query optimizer improvements: stats, ANALYZE, histograms | Medium | Large | `pkg/sql/planner.go`, statistics storage in `pkg/catalog` | ✅ Completed |
+| 9 | Logical replication (pub/sub, logical decoding) | Medium | Large | `pkg/replication`, `pkg/wal` | ❌ Not started |
+| 10 | Advanced index types: GIN (for JSON/FTS), GiST | Medium | Large | `pkg/btree` (new packages) and `pkg/fts` | ❌ Not started |
+| 11 | Materialized views + refresh support | Medium | Medium | `pkg/sql` (planner/executor), `pkg/catalog` | ❌ Not started |
+| 12 | Extension system (pluggable modules/FDW) | Low | Large | `pkg/extensions` (new) | ❌ Not started |
+| 13 | Prepared transactions (two-phase commit) | Low | Medium | `pkg/txn`, `pkg/wal` | ❌ Not started |
+| 14 | Parallel query / vectorized execution | Low | Large | `pkg/sql` (executor) | ❌ Not started |
+| 15 | Rich types (arrays, ranges, geo) & JSON enhancements | Low | Medium | `pkg/sql/ast.go`, `pkg/catalog/types.go` | 🟡 Partial — JSON path/arrow operators (`->`, `->>`, `#>`) are implemented; arrays/ranges/geo types are not |
+| 16 | Physical replication & partitioning rebuild | — | Large | `pkg/wal` (streaming), `pkg/catalog` | ⚠️ Previously implemented, then **removed as unreachable dead code** (never wired into a binary) during the P2 structural cleanup — see `CHANGELOG.md`'s "Unreleased" entry. Not currently planned; do not rebuild without a concrete consumer that keeps it wired in. |
+| 20 | pgwire never actually authenticated anyone; GRANT/REVOKE were never enforced | Critical | Medium | `pkg/pgwire/server.go`, `pkg/sql/exec/session.go`, `pkg/auth/auth.go` | ✅ Completed — see detail below |
+| 21 | WAL segments never rotate or truncate | Medium | Medium | `pkg/wal/wal.go`, `pkg/wal/checkpoint.go` | ✅ Completed — truncated at checkpoints |
+| 22 | Sharding server side (`pkg/shard.ShardNode`) is unreachable | Medium | Small | `pkg/shard/node.go`, `cmd/veridicaldb/main.go` | ❌ Not started — coordinator/client side is wired into `--serve`/`--tui`; nothing starts the listener side, so `sharding.enabled: true` can never connect |
+| 23 | Dead `storage`/`server` config knobs (buffer pool size, WAL buffer size, checkpoint interval, max connections, read/write timeouts, bind host) | Medium | Medium | `pkg/config/config.go`, `pkg/storage/storage.go`, `pkg/wal/checkpoint.go`, `pkg/pgwire/server.go`, `cmd/veridicaldb/main.go` | ✅ Completed — all applied |
+| 24 | Background archive/checkpoint loops swallow errors; automated backup retention + backup Prometheus metrics are unwired | Medium | Small | `pkg/backup/archiver.go`, `pkg/wal/checkpoint.go`, `pkg/backup/retention.go`, `pkg/backup/metrics.go` | ❌ Not started — see `DESIGN.md` Known Issues #11–12 |
+| 25 | Misc. dead code: unreachable `S3Archiver` (no config fields), unused `vacuum.NewCatalogAdapter`, `SystemCatalog.GetIndexes()` always-nil stub, unreachable `NULLS FIRST/LAST` parser branch | Low | Small | `pkg/backup/s3.go`, `pkg/vacuum/adapter.go`, `pkg/observability/system_catalog.go`, `pkg/sql/parse/parser.go` | ❌ Not started — see `DESIGN.md` Known Issue #13; harmless but should either be wired up or removed |
 
 ---
 
@@ -101,15 +108,13 @@ This roadmap captures high-value items to bring VeridicalDB closer to PostgreSQL
 - Next steps: Close outstanding tickets referencing "Backup & PITR caveats" and mark this item as done in project tracking.
 - Suggested files: `cmd/veridicaldb/*`, `pkg/wal/*`, `pkg/backup/*`
 
-### 5) pgwire extended protocol completion (Rank 5 — High / Medium)
+### 5) pgwire extended protocol completion (Rank 5 — High / Medium) ✅ (Completed)
 
 - Why: Compatibility with `psql` and client drivers depends on correct extended flow.
-- Acceptance criteria:
+- Status: **Completed** — real parameter substitution via `exec.SubstituteParams`, wired into `handleExecute` (`pkg/pgwire/server.go`); `CancelRequest` fully handled with pid/secret lookup (`cancelConnection`); portal row-limits implemented with `MsgPortalSuspended`.
+- Acceptance criteria (met):
   - `Parse`/`Bind`/`Execute` properly bind parameters (`$1` etc.) to prepared statements and `Execute` respects portal row limits.
-  - `CancelRequest` implementation cancels a running query (close connection or signal session for graceful cancel) and is tested.
-- First steps:
-  - Implement parameter substitution in `handleExecute` to use stored `Portal.Params`.
-  - Implement a connection lookup for CancelRequest; tests in `pkg/pgwire`.
+  - `CancelRequest` implementation cancels a running query and is tested.
 
 ### 6) Autovacuum & MVCC GC (Rank 6 — High / Medium) ✅ (Completed)
 
@@ -133,9 +138,52 @@ This roadmap captures high-value items to bring VeridicalDB closer to PostgreSQL
   - `pkg/vacuum/adapter.go` — StorageAdapter and CatalogAdapter for integration
   - `pkg/vacuum/vacuum_test.go` — Comprehensive unit tests (11 tests)
 - Next steps / follow-ups:
-  - Wire vacuum into the running database session for SQL `VACUUM` command
+  - ~~Wire vacuum into the running database session for SQL `VACUUM` command~~ **Done** — `VACUUM [FULL] [table]` now parses (`pkg/sql/ast.VacuumStmt`) and executes against the session's live `MVCCTableManager`/`txn.Manager` (`pkg/sql/exec.executeVacuum`), not a second throwaway instance like the CLI path uses.
   - Add integration tests that create bloat and verify space reclamation
   - Consider adding freeze/anti-wraparound logic for long-running systems
+
+### 7) Observability: Prometheus metrics + EXPLAIN ANALYZE + pprof (Rank 7 — Medium / Small) ✅ (Completed — converged)
+
+- Status: **Completed.** `cmd/veridicaldb --serve` now starts the pgwire server plus an observability HTTP server (`/metrics`, `/health`, `/ready`, `/live`, `/debug/pprof/*`) on `server.observability_port` (default 8081). This converges the formerly separate, diverged `cmd/server` binary (which had this working but wasn't built by `make build`/the Dockerfile and wasn't documented) into the one binary everything else uses — `cmd/server` has been deleted. `pkg/observability.SystemCatalog` gained `AddMetricsProvider` so additional Prometheus-text sources can compose into `/metrics` alongside the existing shard-coordinator provider.
+- Remaining follow-up (small): `pkg/vacuum`/`pkg/backup` still generate their own Prometheus text but aren't wired into the live `/metrics` output — they run as one-off CLI commands (`veridicaldb vacuum run`, `veridicaldb backup ...`), not daemons resident in the `--serve` process, so there's no live instance to pull metrics from yet. `EXPLAIN ANALYZE` genuinely re-executes the query and reports real row counts, but still has no per-node timing or buffer stats.
+
+### 8) Query optimizer improvements: stats, ANALYZE, histograms (Rank 8 — Medium / Large) ✅ (Completed)
+
+- Status: **Completed** — real `StatsManager`/`Histogram` with buckets, frequencies, and distinct counts (`pkg/stats`); the planner wires it via `SetStatsManager`/`estimateCost` with a no-stats fallback (`pkg/sql/planner`); `ANALYZE` is parsed and executed for real, computing and storing per-table/column stats (`pkg/sql/exec`).
+
+### 9–15) Logical replication, GIN/GiST, materialized views, extensions, 2PC, parallel query, rich types — ❌ Not started
+
+- Confirmed via repo-wide search: none of these exist in `pkg/` or `internal/` beyond doc text. Arrays/ranges/geo types are the one partial exception under item 15 — JSON path/arrow operators (`->`, `->>`, `#>`) are fully implemented end-to-end, but no array/range/geo `DataType` exists in `pkg/catalog/types.go`.
+- No change in priority ranking; listed here only to confirm the roadmap table's lack of a "✅" was accurate, not an oversight.
+
+### 16) Physical replication & partitioning rebuild — ⚠️ previously shipped, then removed as dead code
+
+- Both `pkg/replication` (primary-replica streaming WAL + failover) and `pkg/partition` (range/hash/list partitioning) were implemented and at one point documented as "✅ Complete" in `Readme.md`.
+- During the P2 structural cleanup, both were deleted as **unreachable from either binary** — see `CHANGELOG.md`'s "Unreleased" entry, which explicitly says "treat replication as unshipped."
+- Decision: **not currently planned.** Rebuilding without a concrete consumer (something in `cmd/veridicaldb` that actually depends on it) risks the same fate. If a real multi-node deployment need emerges, scope this as a fresh Large item with the consumer wired in from day one, not as a revival of the deleted code.
+
+### 17) TUI: Users/Backup/History screens were permanently empty dead UI ✅ (Completed)
+
+- Status: **Completed.** All three screens read from a `TUIPersistence` JSON log hardcoded to path `"data"` (not the real configured data directory), and the corresponding writers (`LogUserAction`, `LogBackup`, `AddQueryToHistory`) had zero callers in production code — meaning these screens showed permanent emptiness in any real deployment, not just "read-only."
+- Fixed: Users and Backup now show live state (real user catalog, real on-disk backups) via injected `*auth.UserCatalog` / `*backup.Manager` instead of the dead persistence log; both support real mutating actions (create/delete/grant/revoke/toggle-superuser for Users; create/delete for Backup). Query History now records every query actually run via the TUI, using the session's real `DataDir()`. Also fixed: `TUIPersistence.AddQueryToHistory` never called `.Save()`, so even a correctly-pathed write would have been silently lost.
+- See `CHANGELOG.md`'s "Unreleased" entry for full detail and file list.
+
+### 18) `cmd/veridicaldb --tui` and the default REPL ran without WAL durability ✅ (Completed)
+
+- Status: **Completed.** Both `internal/cli/repl.go` (`Initialize`) and `cmd/veridicaldb`'s `runTUI` called `engine.Open` without `Durable: true`, so the two most-used entry points had no WAL and no crash recovery — silently contradicting `Readme.md`'s WAL/crash-recovery claims. Both now set `Durable: true`, matching `--serve`.
+- This was also a hard prerequisite for wiring a real backup manager into the TUI (item 17): `backup.Manager.CreateBaseBackup` dereferences `walMgr` unconditionally and would have panicked against a non-durable (nil-WAL) session.
+
+### 19) `storage.wal_dir` is config-schema-only, not honored by the engine — ❌ Not started
+
+- The setting is ignored everywhere: the engine and the backup/WAL commands all use `<data_dir>/wal.log`. They used to disagree, which broke backups; what remains is supporting a separate directory. See `DESIGN.md` Known Issue #6.
+
+### 20) pgwire never authenticated anyone; GRANT/REVOKE were never enforced ✅ (Completed)
+
+- Status: **Completed — the most serious finding of this audit.** `pkg/pgwire/server.go`'s `processStartup` sent `AuthenticationOK` to every connecting client unconditionally — no password check, ever. `Session.Authenticate` had zero production callers, so `Session.currentUser` was always empty, which meant the (already-written) superuser checks guarding `CREATE USER`/`DROP USER`/`ALTER USER`/`GRANT`/`REVOKE` were always skipped (they're gated on `currentUser != ""`). Separately, `auth.HasPrivilege`/`CheckAccess` had zero callers anywhere — even an authenticated, correctly-GRANTed user had no enforcement on ordinary `SELECT`/`INSERT`/`UPDATE`/`DELETE`.
+- Fixed: `Conn.processStartup` now performs a real cleartext-password handshake (`AuthenticationCleartextPassword` → `PasswordMessage` → `Session.Authenticate`) whenever the session has a user catalog attached, closing the connection with `FATAL 28P01` on failure — exactly like a real PostgreSQL server. `Session.Execute` now calls a new `checkPrivilege` helper for `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` against the statement's named table, enforcing `auth.UserCatalog.CheckAccess` for authenticated non-superusers.
+- Verified end-to-end against the real `--serve` binary via `psql`: wrong password rejected with `FATAL`; correct password connects; a non-superuser denied `SELECT`/`INSERT` on a table with no grants; `GRANT SELECT` immediately allows `SELECT` but still denies `INSERT`; `REVOKE` immediately re-denies. Also added `pkg/sql/exec/privilege_test.go` as a regression test, and fixed `pkg/pgwire/feature_matrix_test.go` (which exercises a real `engine.DB`-backed session, so it now needs to actually authenticate) to use a fixed `VERIDICALDB_DEFAULT_ADMIN_PASSWORD` for the handshake.
+- Deliberately unchanged: the local REPL and TUI never call `Authenticate`/`SetCurrentUser`, so `currentUser` stays empty there and `checkPrivilege`/the superuser checks are no-ops — this preserves the existing trust model (local filesystem access to the data directory is already the real privilege boundary for those two entry points), matching the decision already made for the TUI admin screens. Only the network-facing pgwire listener needed the fix.
+- Still not covered (see `DESIGN.md` Known Issue #10): privilege checks only look at the statement's primary table, not joined tables, views, or `UPDATE ... FROM` / `DELETE ... USING` secondary tables; DDL (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`) still has no privilege gate at all for authenticated non-superusers.
 
 ---
 

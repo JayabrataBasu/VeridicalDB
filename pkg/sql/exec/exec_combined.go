@@ -152,11 +152,9 @@ func (e *MVCCExecutor) evalConditionCombinedMVCC(expr ast.Expression, cs *combin
 
 	case *ast.UnaryExpr:
 		if ex.Op == token.TOKEN_NOT {
-			v, err := e.evalConditionCombinedMVCC(ex.Expr, cs, row, tx)
-			if err != nil {
-				return false, err
-			}
-			return !v, nil
+			return evalNot(ex.Expr, func(expr ast.Expression) (bool, error) {
+				return e.evalConditionCombinedMVCC(expr, cs, row, tx)
+			})
 		}
 
 	case *ast.IsNullExpr:
@@ -328,9 +326,6 @@ func (e *MVCCExecutor) applyMVCCUpdates(tableName string, meta *catalog.TableMet
 		if err := e.checkVarcharLengths(meta.Schema, u.newRow); err != nil {
 			return err
 		}
-		if err := e.checkUniqueness(tableName, meta.Schema, u.newRow, u.rid, tx); err != nil {
-			return err
-		}
 		if err := e.checkForeignKeys(meta, u.newRow, tx); err != nil {
 			return err
 		}
@@ -338,18 +333,8 @@ func (e *MVCCExecutor) applyMVCCUpdates(tableName string, meta *catalog.TableMet
 		if err := e.fireBeforeUpdateTriggers(tableName, u.oldRow, u.newRow, meta.Schema); err != nil {
 			return fmt.Errorf("BEFORE UPDATE trigger failed: %w", err)
 		}
-		if err := e.updateIndexesOnDelete(tableName, u.rid, u.oldRow, meta.Schema); err != nil {
-			return fmt.Errorf("update index remove failed: %w", err)
-		}
-		if err := e.mtm.MarkDeleted(u.rid, tx); err != nil {
+		if err := e.storeRow(meta, u.newRow, u.rid, tx); err != nil {
 			return fmt.Errorf("update failed: %w", err)
-		}
-		newRID, err := e.mtm.Insert(tableName, u.newRow, tx)
-		if err != nil {
-			return fmt.Errorf("update insert failed: %w", err)
-		}
-		if err := e.updateIndexesOnInsert(tableName, newRID, u.newRow, meta.Schema); err != nil {
-			return fmt.Errorf("update index insert failed: %w", err)
 		}
 		if err := e.fireAfterUpdateTriggers(tableName, u.oldRow, u.newRow, meta.Schema); err != nil {
 			return fmt.Errorf("AFTER UPDATE trigger failed: %w", err)
@@ -359,7 +344,8 @@ func (e *MVCCExecutor) applyMVCCUpdates(tableName string, meta *catalog.TableMet
 }
 
 // applyMVCCDeletes runs the shared write-back for a batch of delete candidates:
-// FK-RESTRICT check, BEFORE/AFTER triggers, index cleanup, and mark-deleted.
+// FK-RESTRICT check, BEFORE/AFTER triggers, and mark-deleted. Index entries stay
+// until VACUUM; see addIndexEntries.
 // Used by both plain DELETE and DELETE ... USING.
 func (e *MVCCExecutor) applyMVCCDeletes(tableName string, meta *catalog.TableMeta, cands []mvccDeleteCandidate, tx *txn.Transaction) error {
 	for _, d := range cands {
@@ -369,12 +355,10 @@ func (e *MVCCExecutor) applyMVCCDeletes(tableName string, meta *catalog.TableMet
 		if err := e.fireBeforeDeleteTriggers(tableName, d.values, meta.Schema); err != nil {
 			return fmt.Errorf("BEFORE DELETE trigger failed: %w", err)
 		}
-		if err := e.updateIndexesOnDelete(tableName, d.rid, d.values, meta.Schema); err != nil {
-			return fmt.Errorf("delete index cleanup failed: %w", err)
-		}
 		if err := e.mtm.MarkDeleted(d.rid, tx); err != nil {
 			return fmt.Errorf("delete failed: %w", err)
 		}
+		e.countRows("delete", 1)
 		if err := e.fireAfterDeleteTriggers(tableName, d.values, meta.Schema); err != nil {
 			return fmt.Errorf("AFTER DELETE trigger failed: %w", err)
 		}

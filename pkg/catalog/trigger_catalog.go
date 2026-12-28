@@ -56,7 +56,8 @@ func (e TriggerEvent) String() string {
 	}
 }
 
-// TriggerMeta holds metadata for a trigger.
+// TriggerMeta holds metadata for a trigger. TableName is qualified by database;
+// see Qualify.
 type TriggerMeta struct {
 	Name         string        `json:"name"`
 	TableName    string        `json:"table_name"`
@@ -289,5 +290,25 @@ func (tc *TriggerCatalog) DropTriggersForTable(tableName string) error {
 	defer tc.mu.Unlock()
 
 	delete(tc.triggers, tableName)
+	return tc.save()
+}
+
+// RenameTable moves a table's triggers to its new name.
+func (tc *TriggerCatalog) RenameTable(oldName, newName string) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+
+	old, ok := tc.triggers[oldName]
+	if !ok {
+		return nil
+	}
+	moved := make(map[string]*TriggerMeta, len(old))
+	for name, t := range old {
+		renamed := *t
+		renamed.TableName = newName
+		moved[name] = &renamed
+	}
+	delete(tc.triggers, oldName)
+	tc.triggers[newName] = moved
 	return tc.save()
 }

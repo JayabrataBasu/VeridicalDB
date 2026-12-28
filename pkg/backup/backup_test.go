@@ -28,7 +28,7 @@ func TestBackupManager_CreateBaseBackup(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestBackupManager_CreateUncompressedBackup(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestBackupManager_VerifyBackup(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestBackupManager_DeleteBackup(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestBackupManager_PruneOldBackups(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestArchiver_ArchiveAndList(t *testing.T) {
 	archiveDir := t.TempDir()
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestArchiver_FindSegmentsForPITR(t *testing.T) {
 	archiveDir := t.TempDir()
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,10 @@ func TestArchiver_FindSegmentsForPITR(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create multiple archives
+	// Create multiple archives. AUDIT_2026-10.md finding T1: the original
+	// version of this test only called FindSegmentsForPITR(0, nil, nil) —
+	// no actual target bound — so the filtering logic that stops at a
+	// given LSN/time was never exercised.
 	for i := 0; i < 3; i++ {
 		rec := &wal.Record{
 			Type:      wal.RecordInsert,
@@ -387,13 +390,48 @@ func TestArchiver_FindSegmentsForPITR(t *testing.T) {
 		}
 	}
 
-	// Find segments from start
+	// No target bound: every archived segment is needed.
 	segments, err := archiver.FindSegmentsForPITR(0, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(segments) < 1 {
-		t.Errorf("Expected at least 1 segment, got %d", len(segments))
+	if len(segments) != 3 {
+		t.Fatalf("expected all 3 segments with no target bound, got %d", len(segments))
+	}
+
+	// Real target bound, taken from an actual archived segment (not
+	// guessed from a WAL record's own LSN, which labels where a record
+	// *starts* rather than an archived segment's upper bound): stop at
+	// the 2nd segment's LSN, so the 3rd segment (archived after the
+	// target) must not be included.
+	targetLSN := segments[1].LSN
+	limited, err := archiver.FindSegmentsForPITR(0, nil, &targetLSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 2 {
+		t.Fatalf("expected exactly 2 segments up to targetLSN=%d, got %d: %v", targetLSN, len(limited), limited)
+	}
+	for _, seg := range limited {
+		if seg.LSN > targetLSN {
+			t.Errorf("segment LSN %d exceeds targetLSN %d — should have stopped", seg.LSN, targetLSN)
+		}
+	}
+
+	// Real target time bound: a target at the 1st segment's own timestamp
+	// must still include the 2nd segment — PITR needs the segment whose
+	// range crosses the target to be able to replay up to that exact
+	// point, so FindSegmentsForPITR always includes one segment past a
+	// time-based boundary (the same reasoning an LSN-based target
+	// naturally gets via the inclusive "seg.LSN >= *targetLSN" check
+	// above); it must still correctly exclude the 3rd.
+	targetTime := segments[0].Timestamp
+	byTime, err := archiver.FindSegmentsForPITR(0, &targetTime, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byTime) != 2 {
+		t.Fatalf("expected exactly 2 segments up to targetTime (inclusive of the crossing segment), got %d", len(byTime))
 	}
 }
 
@@ -402,7 +440,7 @@ func TestArchiver_PruneSegments(t *testing.T) {
 	archiveDir := t.TempDir()
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +498,7 @@ func TestRestore_BasicRestore(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +573,7 @@ func TestRestore_PITRWithTargetLSN(t *testing.T) {
 	}
 
 	// Create WAL
-	walDir := filepath.Join(dataDir, "wal")
+	walDir := dataDir
 	if err := os.MkdirAll(walDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -576,8 +614,16 @@ func TestRestore_PITRWithTargetLSN(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// AUDIT_2026-10.md finding T1: this was a t.Logf, so a PITR
+	// implementation that ignored TargetLSN entirely would still pass.
+	// With no archived WAL segments beyond the base backup,
+	// replayWALForPITR has nothing to replay and must report the base
+	// backup's own EndLSN, which equals targetLSN here by construction.
 	if result.RestoredLSN != targetLSN {
-		t.Logf("Note: Restored LSN %d may differ from target %d (no archived segments)", result.RestoredLSN, targetLSN)
+		t.Errorf("Restored LSN %d does not match target %d", result.RestoredLSN, targetLSN)
+	}
+	if result.WALSegmentsApplied != 0 {
+		t.Errorf("expected 0 WAL segments applied (none were archived), got %d", result.WALSegmentsApplied)
 	}
 }
 
@@ -705,5 +751,16 @@ func TestRunCommandErrorPropagation(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "exit status") {
 		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestNewManagerNeedsADataDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "missing")
+	cfg := &Config{BackupDir: filepath.Join(dataDir, "backups"), ArchiveDir: filepath.Join(dataDir, "wal_archive")}
+	if _, err := NewManager(cfg, dataDir, nil); err == nil {
+		t.Error("made a backup manager for a directory that does not exist")
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Errorf("the data directory was created: %v", err)
 	}
 }

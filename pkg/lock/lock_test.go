@@ -181,6 +181,99 @@ func TestLockUpgrade(t *testing.T) {
 	}
 }
 
+// TestLockUpgradeFromWaitQueueIsGranted is a regression test for
+// AUDIT_2026-10.md finding L1: an S->X upgrade that must queue (because
+// another transaction also holds S) must be granted once it becomes the
+// sole holder, not rejected forever.
+func TestLockUpgradeFromWaitQueueIsGranted(t *testing.T) {
+	mgr := NewManager()
+	mgr.SetTimeout(200 * time.Millisecond) // fail fast, not after the 5s default, if this regresses
+
+	resource := TableResource("items")
+	var tx1, tx2 txn.TxID = 1, 2
+
+	if err := mgr.Acquire(tx1, resource, ModeShared); err != nil {
+		t.Fatalf("tx1 acquire shared: %v", err)
+	}
+	if err := mgr.Acquire(tx2, resource, ModeShared); err != nil {
+		t.Fatalf("tx2 acquire shared: %v", err)
+	}
+
+	upgradeErrCh := make(chan error, 1)
+	go func() {
+		upgradeErrCh <- mgr.Acquire(tx1, resource, ModeExclusive)
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let the upgrade request queue
+
+	if err := mgr.Release(tx2, resource); err != nil {
+		t.Fatalf("tx2 release: %v", err)
+	}
+
+	select {
+	case err := <-upgradeErrCh:
+		if err != nil {
+			t.Fatalf("expected queued upgrade to be granted once sole holder, got: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("queued upgrade was never granted")
+	}
+}
+
+// TestLockUpgradeGrantedFromQueueReleasesCorrectResource is a regression
+// test for AUDIT_2026-10.md finding L2: a lock granted via the wait queue
+// must be tracked under its real resource, not a zero-value ResourceID, so
+// ReleaseAll can actually find and free it.
+func TestLockUpgradeGrantedFromQueueReleasesCorrectResource(t *testing.T) {
+	mgr := NewManager()
+	mgr.SetTimeout(500 * time.Millisecond)
+
+	resource := TableResource("items")
+	var tx1, tx2 txn.TxID = 1, 2
+
+	if err := mgr.Acquire(tx1, resource, ModeShared); err != nil {
+		t.Fatalf("tx1 acquire shared: %v", err)
+	}
+	if err := mgr.Acquire(tx2, resource, ModeShared); err != nil {
+		t.Fatalf("tx2 acquire shared: %v", err)
+	}
+
+	upgradeErrCh := make(chan error, 1)
+	go func() {
+		upgradeErrCh <- mgr.Acquire(tx1, resource, ModeExclusive)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := mgr.Release(tx2, resource); err != nil {
+		t.Fatalf("tx2 release: %v", err)
+	}
+	if err := <-upgradeErrCh; err != nil {
+		t.Fatalf("upgrade not granted: %v", err)
+	}
+
+	// tx1 now holds X on resource, granted via the wait queue.
+	mgr.ReleaseAll(tx1)
+
+	active, waiting := mgr.Stats()
+	if active != 0 || waiting != 0 {
+		t.Fatalf("expected 0 active/waiting locks after ReleaseAll, got active=%d waiting=%d", active, waiting)
+	}
+
+	// A fresh transaction must be able to acquire the resource immediately
+	// — previously the lock would have leaked and this would time out.
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.Acquire(3, resource, ModeExclusive)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("fresh acquire after ReleaseAll failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("resource appears permanently leaked after ReleaseAll")
+	}
+}
+
 func TestReleaseAll(t *testing.T) {
 	mgr := NewManager()
 	var txID txn.TxID = 1
@@ -278,10 +371,19 @@ func TestWaitAndGrant(t *testing.T) {
 		tx2Err = mgr.Acquire(tx2, resource, ModeShared)
 	}()
 
-	// Give tx2 time to start waiting
-	time.Sleep(50 * time.Millisecond)
-
-	_, waiting := mgr.Stats()
+	// Poll until tx2's request is actually registered as waiting, instead
+	// of sleeping a fixed duration and hoping it was long enough — a
+	// fixed sleep is flaky under CI load. See AUDIT_2026-10.md finding
+	// T5.
+	deadline := time.Now().Add(2 * time.Second)
+	var waiting int
+	for {
+		_, waiting = mgr.Stats()
+		if waiting == 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if waiting != 1 {
 		t.Errorf("expected 1 waiting request, got %d", waiting)
 	}

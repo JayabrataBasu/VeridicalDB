@@ -126,90 +126,39 @@ func substituteParamsDelete(stmt *ast.DeleteStmt, params []catalog.Value) (*ast.
 }
 
 func substituteParamsExpr(expr ast.Expression, params []catalog.Value) (ast.Expression, error) {
-	if expr == nil {
-		return nil, nil
-	}
-
-	switch e := expr.(type) {
-	case *ast.PlaceholderExpr:
-		if e.Index > len(params) {
-			return nil, fmt.Errorf("parameter index $%d out of range (count: %d)", e.Index, len(params))
-		}
-		return &ast.LiteralExpr{Value: params[e.Index-1]}, nil
-
-	case *ast.BinaryExpr:
-		left, err := substituteParamsExpr(e.Left, params)
-		if err != nil {
-			return nil, err
-		}
-		right, err := substituteParamsExpr(e.Right, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.BinaryExpr{Left: left, Op: e.Op, Right: right}, nil
-
-	case *ast.UnaryExpr:
-		sub, err := substituteParamsExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.UnaryExpr{Op: e.Op, Expr: sub}, nil
-
-	case *ast.FunctionExpr:
-		newArgs := make([]ast.Expression, len(e.Args))
-		for i, arg := range e.Args {
-			var err error
-			newArgs[i], err = substituteParamsExpr(arg, params)
+	return mapExpr(expr, func(x ast.Expression) (ast.Expression, error) {
+		switch x := x.(type) {
+		case *ast.PlaceholderExpr:
+			if x.Index < 1 || x.Index > len(params) {
+				return nil, fmt.Errorf("parameter index $%d out of range (count: %d)", x.Index, len(params))
+			}
+			return &ast.LiteralExpr{Value: params[x.Index-1]}, nil
+		case *ast.InExpr:
+			if x.Subquery == nil {
+				return nil, nil
+			}
+			left, err := substituteParamsExpr(x.Left, params)
 			if err != nil {
 				return nil, err
 			}
+			query, err := substituteParamsSelect(x.Subquery, params)
+			if err != nil {
+				return nil, err
+			}
+			return &ast.InExpr{Left: left, Subquery: query, Not: x.Not}, nil
+		case *ast.SubqueryExpr:
+			query, err := substituteParamsSelect(x.Query, params)
+			if err != nil {
+				return nil, err
+			}
+			return &ast.SubqueryExpr{Query: query}, nil
+		case *ast.ExistsExpr:
+			query, err := substituteParamsSelect(x.Query, params)
+			if err != nil {
+				return nil, err
+			}
+			return &ast.ExistsExpr{Query: query, Not: x.Not}, nil
 		}
-		return &ast.FunctionExpr{Name: e.Name, Args: newArgs}, nil
-
-	case *ast.BetweenExpr:
-		subExpr, err := substituteParamsExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		subLow, err := substituteParamsExpr(e.Low, params)
-		if err != nil {
-			return nil, err
-		}
-		subHigh, err := substituteParamsExpr(e.High, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.BetweenExpr{Expr: subExpr, Low: subLow, High: subHigh, Not: e.Not}, nil
-
-	case *ast.LikeExpr:
-		subExpr, err := substituteParamsExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		subPattern, err := substituteParamsExpr(e.Pattern, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.LikeExpr{Expr: subExpr, Pattern: subPattern, CaseInsensitive: e.CaseInsensitive, Not: e.Not}, nil
-
-	case *ast.IsNullExpr:
-		subExpr, err := substituteParamsExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.IsNullExpr{Expr: subExpr, Not: e.Not}, nil
-
-	case *ast.CastExpr:
-		subExpr, err := substituteParamsExpr(e.Expr, params)
-		if err != nil {
-			return nil, err
-		}
-		return &ast.CastExpr{Expr: subExpr, TargetType: e.TargetType}, nil
-
-	case *ast.LiteralExpr, *ast.ColumnRef:
-		return e, nil
-
-	default:
-		return e, nil
-	}
+		return nil, nil
+	})
 }

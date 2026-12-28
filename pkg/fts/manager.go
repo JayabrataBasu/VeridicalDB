@@ -2,10 +2,13 @@ package fts
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 )
 
-// Manager manages all full-text search indexes for a database.
+// Manager manages all full-text search indexes. Index and table names are
+// qualified by database; see catalog.Qualify.
 type Manager struct {
 	dataDir string
 	indexes map[string]*InvertedIndex
@@ -73,6 +76,62 @@ func (m *Manager) DropIndex(name string) error {
 	}
 
 	delete(m.indexes, name)
+	return nil
+}
+
+// DropIndexesForTable removes every index of a table. With columns given, only
+// indexes that use one of them.
+func (m *Manager) DropIndexesForTable(tableName string, columns ...string) error {
+	for _, meta := range m.ListIndexes() {
+		if meta.TableName != tableName {
+			continue
+		}
+		uses := len(columns) == 0
+		for _, col := range columns {
+			uses = uses || slices.ContainsFunc(meta.Columns, func(c string) bool { return strings.EqualFold(c, col) })
+		}
+		if !uses {
+			continue
+		}
+		if err := m.DropIndex(meta.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RenameTable moves a table's indexes to its new name.
+func (m *Manager) RenameTable(oldName, newName string) error {
+	return m.updateTable(oldName, func(idx *InvertedIndex) { idx.TableName = newName })
+}
+
+// RenameColumn updates a table's indexes after one of its columns is renamed.
+func (m *Manager) RenameColumn(tableName, oldName, newName string) error {
+	return m.updateTable(tableName, func(idx *InvertedIndex) {
+		idx.Columns = slices.Clone(idx.Columns)
+		for i, col := range idx.Columns {
+			if strings.EqualFold(col, oldName) {
+				idx.Columns[i] = newName
+			}
+		}
+	})
+}
+
+func (m *Manager) updateTable(tableName string, change func(*InvertedIndex)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, idx := range m.indexes {
+		if idx.TableName != tableName {
+			continue
+		}
+		idx.mu.Lock()
+		change(idx)
+		idx.dirty = true
+		idx.mu.Unlock()
+		if err := idx.Save(m.dataDir); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

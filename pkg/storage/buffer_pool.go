@@ -52,6 +52,13 @@ func NewBufferPool(maxPages int, pageSize int) *BufferPool {
 	}
 }
 
+// SetMaxPages changes the capacity. Pages over it are evicted as room is needed.
+func (bp *BufferPool) SetMaxPages(n int) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	bp.maxPages = max(n, 1)
+}
+
 // FetchPage retrieves a page from buffer pool or loads from disk.
 // The page is pinned and must be released with UnpinPage when done.
 func (bp *BufferPool) FetchPage(key BufferKey, loader func() ([]byte, error)) ([]byte, error) {
@@ -72,7 +79,7 @@ func (bp *BufferPool) FetchPage(key BufferKey, loader func() ([]byte, error)) ([
 
 	// Page not in pool, need to load from disk
 	// First, ensure we have space (evict if necessary)
-	if len(bp.pool) >= bp.maxPages {
+	for len(bp.pool) >= bp.maxPages {
 		if err := bp.evictLRUPage(); err != nil {
 			return nil, fmt.Errorf("eviction failed: %w", err)
 		}
@@ -229,6 +236,20 @@ func (bp *BufferPool) evictLRUPage() error {
 	}
 
 	return fmt.Errorf("no evictable pages (all pinned or dirty)")
+}
+
+// DropTable discards every cached page of a table, without writing them.
+func (bp *BufferPool) DropTable(table string) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	for key, frame := range bp.pool {
+		if key.Table == table {
+			bp.lru.Remove(frame.lruElement)
+			delete(bp.pool, key)
+			delete(bp.dirtyPages, key)
+		}
+	}
 }
 
 // EvictPage removes a specific page from buffer pool.

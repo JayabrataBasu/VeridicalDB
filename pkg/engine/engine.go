@@ -10,15 +10,24 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/config"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/fts"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/lock"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/observability"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/vacuum"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
 )
 
@@ -56,9 +65,33 @@ type Config struct {
 	// Off by default to preserve historical behavior.
 	EnableLocking bool
 
+	// BufferPoolSize is the memory for cached pages, in bytes. Zero means 1000
+	// pages.
+	BufferPoolSize int64
+
+	// WALBufferSize is how many bytes of log records may wait in memory before
+	// they are written. Commits write them in any case. Zero means 64 KB.
+	WALBufferSize int
+
+	// CheckpointInterval is the time between checkpoints. Zero means 5 minutes.
+	CheckpointInterval time.Duration
+
 	// Logger receives warnings about optional components that could not be
 	// initialized. Nil is fine.
 	Logger Logger
+}
+
+// ConfigFrom returns the configuration of a durable database for the storage
+// section of a configuration file.
+func ConfigFrom(c config.StorageConfig) Config {
+	return Config{
+		DataDir:            c.DataDir,
+		PageSize:           c.PageSize,
+		Durable:            true,
+		BufferPoolSize:     int64(c.BufferPoolMB) << 20,
+		WALBufferSize:      c.WalBufferKB << 10,
+		CheckpointInterval: time.Duration(c.CheckpointSec) * time.Second,
+	}
 }
 
 // DB is an assembled database: one object graph shared by every session it
@@ -83,6 +116,8 @@ type DB struct {
 	procCat    *catalog.ProcedureCatalog
 	ftsMgr     *fts.Manager
 
+	stats  *observability.Statistics
+	lock   io.Closer
 	closed bool
 }
 
@@ -100,13 +135,23 @@ func Open(cfg Config) (*DB, error) {
 		lg = nopLogger{}
 	}
 
-	db := &DB{cfg: cfg, log: lg, txnMgr: txn.NewManager()}
+	db := &DB{cfg: cfg, log: lg, txnMgr: txn.NewManager(), stats: observability.NewStatistics()}
+	db.txnMgr.SetObserver(db.stats.RecordTransaction)
+
+	// Two processes writing the same files would destroy them.
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("engine.Open: %w", err)
+	}
+	var err error
+	if db.lock, err = storage.LockDir(cfg.DataDir); err != nil {
+		return nil, fmt.Errorf("engine.Open: %w", err)
+	}
 
 	var walLog *wal.WAL
 	if cfg.Durable {
-		w, err := wal.Open(cfg.DataDir)
+		w, err := wal.Open(wal.Config{DataDir: cfg.DataDir, BufferSize: cfg.WALBufferSize})
 		if err != nil {
-			return nil, fmt.Errorf("engine.Open: WAL: %w", err)
+			return nil, errors.Join(fmt.Errorf("engine.Open: WAL: %w", err), db.lock.Close())
 		}
 		db.wal = w
 		walLog = w
@@ -114,16 +159,24 @@ func Open(cfg Config) (*DB, error) {
 		db.checkpointer = wal.NewCheckpointer(w, db.txnLogger)
 	}
 
-	// TableManager performs crash recovery internally when given a non-nil WAL.
-	tm, err := catalog.NewTableManager(cfg.DataDir, cfg.PageSize, walLog)
+	// TableManager performs crash recovery internally when given a non-nil
+	// WAL, and (via db.txnMgr here) restores which pre-crash transactions
+	// committed, so their writes stay visible after a restart. See
+	// AUDIT_2026-10.md finding S1.
+	tm, err := catalog.NewTableManagerWithTxnManager(cfg.DataDir, cfg.PageSize, walLog, db.txnMgr)
 	if err != nil {
 		if db.wal != nil {
 			_ = db.wal.Close()
 		}
+		_ = db.lock.Close()
 		return nil, fmt.Errorf("engine.Open: table manager: %w", err)
 	}
 	db.tm = tm
+	if cfg.BufferPoolSize > 0 {
+		tm.Storage().SetBufferPoolSize(cfg.BufferPoolSize)
+	}
 	db.mtm = catalog.NewMVCCTableManager(tm, db.txnMgr, db.txnLogger)
+	db.mtm.SetScanObserver(func(rows int64) { db.stats.RecordRowOp("scan", rows) })
 
 	// Optional capabilities. A failure here is not fatal — the corresponding
 	// SQL features are simply unavailable — but it is logged.
@@ -157,22 +210,68 @@ func Open(cfg Config) (*DB, error) {
 	} else {
 		lg.Warn("engine: full-text search unavailable", "error", err)
 	}
+	if db.idxMgr != nil {
+		if err := db.rebuildIndexes(); err != nil {
+			return nil, errors.Join(fmt.Errorf("engine.Open: indexes: %w", err), db.Close())
+		}
+	}
 	if cfg.EnableLocking {
 		db.lockMgr = lock.NewManager()
 	}
 
 	if db.checkpointer != nil {
 		db.checkpointer.SetPageFlusher(tm.Checkpoint)
+		db.checkpointer.SetStatusSaver(tm.SaveTxnStatus)
+		db.checkpointer.SetKeepFrom(func() (wal.LSN, bool) {
+			lsn, ok, err := wal.ArchivedLSN(cfg.DataDir)
+			if err != nil {
+				lg.Warn("engine: keeping the whole WAL: cannot tell what has been archived", "error", err)
+				return 0, true
+			}
+			return lsn, ok
+		})
+		db.checkpointer.SetErrorHandler(func(err error) {
+			lg.Warn("engine: checkpoint failed", "error", err)
+		})
+		if cfg.CheckpointInterval > 0 {
+			db.checkpointer.SetCheckpointInterval(cfg.CheckpointInterval)
+		}
 		db.checkpointer.StartBackground()
 	}
 
 	return db, nil
 }
 
+// rebuildIndexes recreates the indexes unless the last Close completed. Index
+// pages are not logged, so otherwise they may not match their tables.
+func (db *DB) rebuildIndexes() error {
+	clean, err := db.idxMgr.TakeClean()
+	if err != nil || clean {
+		return err
+	}
+	return exec.RebuildIndexes(db.mtm, db.idxMgr, func(index string, err error) {
+		db.log.Warn("engine: dropped an index that could not be rebuilt", "index", index, "error", err)
+	})
+}
+
+// Vacuum removes dead row versions from tables, or from every table of every
+// database if none are given.
+func (db *DB) Vacuum(ctx context.Context, tables []*catalog.TableMeta, full bool) ([]*vacuum.VacuumResult, *vacuum.Metrics) {
+	defer db.mtm.LockSchema(false)()
+	if len(tables) == 0 {
+		tables = db.Catalog().AllTables()
+	}
+	return exec.Vacuum(ctx, db.mtm, db.idxMgr, tables, full)
+}
+
+// Stats returns the activity of all sessions since Open.
+func (db *DB) Stats() *observability.Statistics { return db.stats }
+
 // NewSession returns a session with every available capability wired in. Every
 // entry point must obtain sessions this way.
 func (db *DB) NewSession() *exec.Session {
 	s := exec.NewSession(db.mtm)
+	s.SetStatistics(db.stats)
 	if db.idxMgr != nil {
 		s.SetIndexManager(db.idxMgr)
 	}
@@ -207,10 +306,16 @@ func (db *DB) Close() error {
 	if db.checkpointer != nil {
 		db.checkpointer.StopBackground()
 	}
-	if db.wal != nil {
-		return db.wal.Close()
+	var errs []error
+	if db.idxMgr != nil {
+		errs = append(errs, db.idxMgr.Close())
 	}
-	return nil
+	errs = append(errs, db.Checkpoint(), db.tm.Close())
+	if db.wal != nil {
+		errs = append(errs, db.wal.Close())
+	}
+	errs = append(errs, db.lock.Close())
+	return errors.Join(errs...)
 }
 
 // TableManager returns the underlying row/heap table manager.
@@ -227,3 +332,16 @@ func (db *DB) Catalog() *catalog.Catalog { return db.tm.Catalog() }
 
 // DatabaseManager returns the multi-database manager, or nil if unavailable.
 func (db *DB) DatabaseManager() *catalog.DatabaseManager { return db.dbMgr }
+
+// WAL returns the write-ahead log, or nil when the database was opened
+// without Durable: true.
+func (db *DB) WAL() *wal.WAL { return db.wal }
+
+// Checkpoint brings the data files up to date, saves which transactions have
+// committed, and removes the part of the WAL that is no longer needed.
+func (db *DB) Checkpoint() error {
+	if db.checkpointer != nil {
+		return db.checkpointer.Checkpoint()
+	}
+	return errors.Join(db.tm.Checkpoint(), db.tm.SaveTxnStatus(db.txnMgr.SaveStatus()))
+}

@@ -360,6 +360,34 @@ func (uc *UserCatalog) Revoke(username, tableName string, priv Priv) error {
 	return uc.save()
 }
 
+// RenameTable moves every user's privileges on a table to its new name.
+func (uc *UserCatalog) RenameTable(oldName, newName string) error {
+	return uc.moveTable(oldName, func(u *User, privs []Priv) { u.Privileges[newName] = privs })
+}
+
+// DropTable removes every user's privileges on a table, so that a later table
+// of the same name does not inherit them.
+func (uc *UserCatalog) DropTable(name string) error {
+	return uc.moveTable(name, func(*User, []Priv) {})
+}
+
+func (uc *UserCatalog) moveTable(name string, move func(*User, []Priv)) error {
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+	changed := false
+	for _, user := range uc.users {
+		if privs, ok := user.Privileges[name]; ok {
+			delete(user.Privileges, name)
+			move(user, privs)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return uc.save()
+}
+
 // HasPrivilege checks if a user has a specific privilege on a table.
 func (uc *UserCatalog) HasPrivilege(username, tableName string, priv Priv) bool {
 	uc.mu.RLock()

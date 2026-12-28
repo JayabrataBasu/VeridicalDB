@@ -7,10 +7,12 @@ package backup
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
 )
 
@@ -92,6 +96,10 @@ func DefaultConfig() *Config {
 	}
 }
 
+// errChanged means the data directory changed during a copy in a way that makes
+// the copy useless.
+var errChanged = errors.New("tables were created, altered or dropped, or the log was truncated twice, during the backup")
+
 // Manager handles backup and restore operations.
 type Manager struct {
 	mu sync.RWMutex
@@ -104,10 +112,18 @@ type Manager struct {
 	checkpointFn func() error
 }
 
-// NewManager creates a new backup manager.
+// NewManager creates a new backup manager. Pass the open log as walMgr if this
+// process has the database open. Pass nil otherwise: backups then only read the
+// data directory, which another process may be using.
 func NewManager(config *Config, dataDir string, walMgr *wal.WAL) (*Manager, error) {
 	if config == nil {
 		config = DefaultConfig()
+	}
+
+	// By default the directories below are inside the data directory. Don't
+	// create that by accident.
+	if _, err := os.Stat(dataDir); err != nil {
+		return nil, fmt.Errorf("data directory: %w", err)
 	}
 
 	// Ensure directories exist
@@ -138,6 +154,10 @@ func (m *Manager) CreateBaseBackup(outputPath string) (*BackupMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if _, err := os.Stat(outputPath); outputPath != "" && err == nil {
+		return nil, fmt.Errorf("%s already exists", outputPath)
+	}
+
 	startTime := time.Now()
 	backupID := fmt.Sprintf("backup_%s", startTime.Format("20060102_150405"))
 
@@ -155,51 +175,40 @@ func (m *Manager) CreateBaseBackup(outputPath string) (*BackupMetadata, error) {
 		}
 	}
 
-	// Record starting LSN
-	startLSN := m.walMgr.CurrentLSN()
-
-	// Flush WAL to ensure durability
-	if err := m.walMgr.Flush(); err != nil {
-		return nil, fmt.Errorf("flush wal: %w", err)
+	if m.walMgr != nil {
+		if err := m.walMgr.Flush(); err != nil {
+			return nil, fmt.Errorf("flush wal: %w", err)
+		}
 	}
 
-	// Create backup
-	var totalSize int64
-	var checksum string
-	files := make(map[string]string)
-
-	if m.config.Compress {
-		size, hash, fileHashes, err := m.createCompressedBackup(outputPath, files)
-		if err != nil {
-			return nil, fmt.Errorf("create compressed backup: %w", err)
+	var result *copyResult
+	for attempt := 1; ; attempt++ {
+		var err error
+		if m.config.Compress {
+			result, err = m.createCompressedBackup(outputPath)
+		} else {
+			result, err = m.createDirectoryBackup(outputPath)
 		}
-		totalSize = size
-		checksum = hash
-		files = fileHashes
-	} else {
-		size, hash, fileHashes, err := m.createDirectoryBackup(outputPath, files)
-		if err != nil {
-			return nil, fmt.Errorf("create directory backup: %w", err)
+		if err == nil {
+			break
 		}
-		totalSize = size
-		checksum = hash
-		files = fileHashes
+		_ = os.RemoveAll(outputPath)
+		if !errors.Is(err, errChanged) || attempt == 5 {
+			return nil, fmt.Errorf("create backup: %w", err)
+		}
 	}
-
-	// Record ending LSN
-	endLSN := m.walMgr.CurrentLSN()
 
 	metadata := &BackupMetadata{
 		ID:         backupID,
 		StartTime:  startTime,
 		EndTime:    time.Now(),
-		StartLSN:   uint64(startLSN),
-		EndLSN:     uint64(endLSN),
+		StartLSN:   uint64(result.startLSN),
+		EndLSN:     uint64(result.endLSN),
 		DataDir:    m.dataDir,
-		Size:       totalSize,
-		Checksum:   checksum,
+		Size:       result.size,
+		Checksum:   result.checksum,
 		Compressed: m.config.Compress,
-		Files:      files,
+		Files:      result.files,
 		Version:    1,
 	}
 
@@ -221,156 +230,313 @@ func (m *Manager) CreateBaseBackup(outputPath string) (*BackupMetadata, error) {
 	return metadata, nil
 }
 
+type copyResult struct {
+	startLSN, endLSN wal.LSN
+	size             int64
+	checksum         string
+	files            map[string]string // checksum by relative path
+}
+
 // createCompressedBackup creates a tar.gz archive of the data directory.
-func (m *Manager) createCompressedBackup(outputPath string, _ map[string]string) (int64, string, map[string]string, error) {
+func (m *Manager) createCompressedBackup(outputPath string) (*copyResult, error) {
 	file, err := os.Create(outputPath)
 	if err != nil {
-		return 0, "", nil, err
+		return nil, err
 	}
 	defer func() { _ = file.Close() }()
 
 	hash := sha256.New()
-	multiWriter := io.MultiWriter(file, hash)
-
-	gzWriter := gzip.NewWriter(multiWriter)
-	defer func() { _ = gzWriter.Close() }()
-
+	gzWriter := gzip.NewWriter(io.MultiWriter(file, hash))
 	tarWriter := tar.NewWriter(gzWriter)
-	defer func() { _ = tarWriter.Close() }()
 
-	var totalSize int64
-	files := make(map[string]string)
-
-	err = filepath.Walk(m.dataDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// Skip the backup directory itself if it's inside data dir
-		if strings.HasPrefix(path, m.config.BackupDir) {
-			return nil
-		}
-		if strings.HasPrefix(path, m.config.ArchiveDir) {
-			return nil
-		}
-
-		// Create tar header
-		relPath, err := filepath.Rel(m.dataDir, path)
-		if err != nil {
-			return err
-		}
-
+	result, err := m.copyDataDir(func(relPath string, info os.FileInfo, size int64, content io.Reader) error {
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return err
 		}
-		header.Name = relPath
-
+		header.Name = filepath.ToSlash(relPath)
+		header.Size = size
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return err
 		}
-
-		// If it's a file, write contents
-		if !info.IsDir() {
-			f, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = f.Close() }()
-
-			fileHash := sha256.New()
-			reader := io.TeeReader(f, fileHash)
-
-			written, err := io.Copy(tarWriter, reader)
-			if err != nil {
-				return err
-			}
-			totalSize += written
-			files[relPath] = hex.EncodeToString(fileHash.Sum(nil))
+		if content == nil {
+			return nil
 		}
-
-		return nil
+		_, err = io.Copy(tarWriter, content)
+		return err
 	})
-
 	if err != nil {
-		return 0, "", nil, err
+		return nil, err
 	}
 
 	// Close writers to flush data
-	if err := tarWriter.Close(); err != nil {
-		return 0, "", nil, err
+	if err := errors.Join(tarWriter.Close(), gzWriter.Close(), file.Sync()); err != nil {
+		return nil, err
 	}
-	if err := gzWriter.Close(); err != nil {
-		return 0, "", nil, err
-	}
-
-	return totalSize, hex.EncodeToString(hash.Sum(nil)), files, nil
+	result.checksum = hex.EncodeToString(hash.Sum(nil))
+	return result, nil
 }
 
 // createDirectoryBackup creates a copy of the data directory.
-func (m *Manager) createDirectoryBackup(outputPath string, _ map[string]string) (int64, string, map[string]string, error) {
-	if err := os.MkdirAll(outputPath, 0755); err != nil {
-		return 0, "", nil, err
-	}
-
+func (m *Manager) createDirectoryBackup(outputPath string) (*copyResult, error) {
 	hash := sha256.New()
-	var totalSize int64
-	files := make(map[string]string)
-
-	err := filepath.Walk(m.dataDir, func(srcPath string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// Skip backup directories
-		if strings.HasPrefix(srcPath, m.config.BackupDir) {
-			return nil
-		}
-		if strings.HasPrefix(srcPath, m.config.ArchiveDir) {
-			return nil
-		}
-
-		relPath, err := filepath.Rel(m.dataDir, srcPath)
-		if err != nil {
-			return err
-		}
+	result, err := m.copyDataDir(func(relPath string, info os.FileInfo, _ int64, content io.Reader) error {
 		dstPath := filepath.Join(outputPath, relPath)
-
-		if info.IsDir() {
-			return os.MkdirAll(dstPath, info.Mode())
+		if content == nil {
+			return os.MkdirAll(dstPath, info.Mode().Perm())
 		}
-
-		// Copy file
-		src, err := os.Open(srcPath)
+		dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
 		if err != nil {
 			return err
 		}
-		defer func() { _ = src.Close() }()
-
-		dst, err := os.Create(dstPath)
-		if err != nil {
-			return err
+		if _, err = io.Copy(io.MultiWriter(dst, hash), content); err == nil {
+			err = dst.Sync()
 		}
-		defer func() { _ = dst.Close() }()
-
-		fileHash := sha256.New()
-		multiWriter := io.MultiWriter(dst, fileHash, hash)
-
-		written, err := io.Copy(multiWriter, src)
-		if err != nil {
-			return err
-		}
-		totalSize += written
-		files[relPath] = hex.EncodeToString(fileHash.Sum(nil))
-
-		return os.Chmod(dstPath, info.Mode())
+		return errors.Join(err, dst.Close())
 	})
-
 	if err != nil {
-		return 0, "", nil, err
+		return nil, err
+	}
+	result.checksum = hex.EncodeToString(hash.Sum(nil))
+	return result, nil
+}
+
+// copyDataDir passes every file and directory of the data directory to add. For
+// a directory the content is nil.
+//
+// The database may be in use meanwhile. Pages are then copied at different
+// times, but the log is copied last, and a page is written only after the log
+// records for it, so recovery can bring every page to the end of the log. It
+// must replay from the checkpoint before the copy began, so later checkpoints
+// are blanked out.
+func (m *Manager) copyDataDir(add func(relPath string, info os.FileInfo, size int64, content io.Reader) error) (*copyResult, error) {
+	result := &copyResult{files: make(map[string]string)}
+	walPath := filepath.Join(m.dataDir, wal.FileName)
+
+	// Hold on to the log as it is now: a checkpoint may replace the file.
+	log, err := wal.OpenReader(walPath, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = log.Close() }()
+	for {
+		rec, err := log.Next()
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			break
+		}
+	}
+	result.startLSN = log.LSN()
+
+	addFile := func(relPath string, info os.FileInfo, size int64, content io.Reader) error {
+		hash := sha256.New()
+		counted := &countingReader{r: io.TeeReader(content, hash)}
+		if err := add(relPath, info, size, counted); err != nil {
+			return err
+		}
+		if counted.n != size {
+			return errChanged
+		}
+		result.size += size
+		result.files[relPath] = hex.EncodeToString(hash.Sum(nil))
+		return nil
 	}
 
-	return totalSize, hex.EncodeToString(hash.Sum(nil)), files, nil
+	err = filepath.Walk(m.dataDir, func(path string, info os.FileInfo, err error) error {
+		if errors.Is(err, os.ErrNotExist) && path != m.dataDir {
+			return errChanged
+		}
+		if err != nil {
+			return err
+		}
+		relPath, err := filepath.Rel(m.dataDir, path)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if samePath(path, m.config.BackupDir) || samePath(path, m.config.ArchiveDir) {
+				return filepath.SkipDir
+			}
+			return add(relPath, info, 0, nil)
+		}
+		if !info.Mode().IsRegular() || skipFile(relPath) {
+			return nil
+		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return errChanged
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		size, err := settledSize(f)
+		if err != nil {
+			return err
+		}
+		return addFile(relPath, info, size, &settledReader{f: f, size: size})
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Copy the log to a temporary file first, because its size must be known.
+	tmpDir, err := os.MkdirTemp("", "veridicaldb-backup-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpLog := filepath.Join(tmpDir, wal.FileName)
+	if result.endLSN, err = copyLog(tmpLog, walPath, log, result.startLSN); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(tmpLog)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return result, addFile(wal.FileName, info, info.Size(), f)
+}
+
+// copyLog writes the whole log to dst: first what was the log when old was
+// opened, then what the file at walPath has beyond that. Checkpoints after
+// start are blanked out.
+func copyLog(dst, walPath string, old *wal.Iterator, start wal.LSN) (wal.LSN, error) {
+	seg, err := wal.CreateSegment(dst, old.Base())
+	if err != nil {
+		return 0, err
+	}
+	defer seg.Discard()
+	if err := old.Rewind(); err != nil {
+		return 0, err
+	}
+	copyFrom := func(it *wal.Iterator) error {
+		for {
+			rec, err := it.Next()
+			if err != nil || rec == nil {
+				return err
+			}
+			if rec.LSN >= start {
+				switch rec.Type {
+				case wal.RecordSchemaChange:
+					return errChanged
+				case wal.RecordCheckpointBegin, wal.RecordCheckpointEnd:
+					rec.Type = wal.RecordPadding
+				}
+			}
+			if err := seg.Write(rec); err != nil {
+				return err
+			}
+		}
+	}
+	if err := copyFrom(old); err != nil {
+		return 0, err
+	}
+	current, err := wal.OpenReader(walPath, seg.Next())
+	if errors.Is(err, wal.ErrInvalidLSN) {
+		return 0, errChanged
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = current.Close() }()
+	if err := copyFrom(current); err != nil {
+		return 0, err
+	}
+	return seg.Next(), seg.Finish(dst)
+}
+
+// skipFile reports whether a file has no place in a backup: it is copied
+// separately, only describes the running instance, or is half written. Without
+// its marker, indexes are rebuilt when the restored database is opened.
+func skipFile(relPath string) bool {
+	switch relPath {
+	case wal.FileName, storage.LockFileName, btree.CleanMarkerFile, wal.ArchiveStateFile,
+		"recovery.done", "recovery.conf":
+		return true
+	}
+	name := filepath.Base(relPath)
+	return strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-")
+}
+
+func samePath(a, b string) bool {
+	a, errA := filepath.Abs(a)
+	b, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && a == b
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// settledSize returns the size of a file, waiting out a write that is
+// extending it.
+func settledSize(f *os.File) (int64, error) {
+	for {
+		before, err := f.Stat()
+		if err != nil {
+			return 0, err
+		}
+		time.Sleep(100 * time.Microsecond)
+		after, err := f.Stat()
+		if err != nil {
+			return 0, err
+		}
+		if before.Size() == after.Size() {
+			return after.Size(), nil
+		}
+	}
+}
+
+// settledReader reads the first size bytes of a file that may be changing. It
+// reads everything twice, until both agree, so as not to return a page that is
+// half old and half new.
+type settledReader struct {
+	f            *os.File
+	offset, size int64
+	check        []byte
+}
+
+func (r *settledReader) Read(p []byte) (int, error) {
+	if r.offset >= r.size {
+		return 0, io.EOF
+	}
+	p = p[:min(int64(len(p)), r.size-r.offset)]
+	if len(r.check) < len(p) {
+		r.check = make([]byte, len(p))
+	}
+	check := r.check[:len(p)]
+	for {
+		if _, err := r.f.ReadAt(p, r.offset); err != nil && err != io.EOF {
+			return 0, err
+		} else if err == io.EOF && r.offset+int64(len(p)) < r.size {
+			return 0, errChanged
+		}
+		n, err := r.f.ReadAt(check, r.offset)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		if n < len(p) {
+			return 0, errChanged // the file shrank
+		}
+		if bytes.Equal(p, check) {
+			r.offset += int64(n)
+			return n, nil
+		}
+	}
 }
 
 // ListBackups returns all available backups sorted by time (newest first).

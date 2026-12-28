@@ -85,14 +85,13 @@ func (m *Manager) Restore(opts RestoreOptions) (*RestoreResult, error) {
 	}
 	result.FilesRestored = filesRestored
 
-	// Step 3: If PITR is requested, replay WAL
+	// Step 3: Recovery replays the log when the database is first opened. For
+	// PITR, extend it with archived records up to the target.
+	result.RestoredTime = meta.EndTime
 	if opts.TargetTime != nil || opts.TargetLSN != nil {
-		segmentsApplied, finalLSN, err := m.replayWALForPITR(opts, meta)
-		if err != nil {
+		if err := m.extendWAL(opts, meta, result); err != nil {
 			return nil, fmt.Errorf("replay wal: %w", err)
 		}
-		result.WALSegmentsApplied = segmentsApplied
-		result.RestoredLSN = finalLSN
 	} else {
 		result.RestoredLSN = meta.EndLSN
 	}
@@ -103,7 +102,6 @@ func (m *Manager) Restore(opts RestoreOptions) (*RestoreResult, error) {
 	}
 
 	result.EndTime = time.Now()
-	result.RestoredTime = time.Now()
 
 	return result, nil
 }
@@ -176,6 +174,9 @@ func (m *Manager) extractCompressedBackup(backupPath, targetDir string) (int, er
 			return filesRestored, err
 		}
 
+		if !filepath.IsLocal(header.Name) {
+			return filesRestored, fmt.Errorf("backup contains an unsafe path: %q", header.Name)
+		}
 		targetPath := filepath.Join(targetDir, header.Name)
 
 		switch header.Typeflag {
@@ -253,80 +254,132 @@ func (m *Manager) extractDirectoryBackup(backupPath, targetDir string) (int, err
 	return filesRestored, err
 }
 
-func (m *Manager) replayWALForPITR(opts RestoreOptions, meta *BackupMetadata) (int, uint64, error) {
+// extendWAL appends archived records to the restored log, up to the target.
+func (m *Manager) extendWAL(opts RestoreOptions, meta *BackupMetadata, result *RestoreResult) error {
+	walPath := filepath.Join(opts.TargetDir, wal.FileName)
+	base, err := wal.OpenReader(walPath, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = base.Close() }()
+	log, err := wal.CreateSegment(walPath, base.Base())
+	if err != nil {
+		return err
+	}
+	defer log.Discard()
+	for {
+		rec, err := base.Next()
+		if err != nil {
+			return err
+		}
+		if rec == nil {
+			break
+		}
+		if err := log.Write(rec); err != nil {
+			return err
+		}
+	}
+	_ = base.Close()
+
+	backupEnd := log.Next()
+	if opts.TargetLSN != nil && wal.LSN(*opts.TargetLSN) < backupEnd {
+		return fmt.Errorf("target LSN %d is before the end of the backup (%d); use an older backup", *opts.TargetLSN, backupEnd)
+	}
+	if opts.TargetTime != nil && opts.TargetTime.Before(meta.EndTime) {
+		return fmt.Errorf("target time %s is before the backup was finished (%s); use an older backup",
+			opts.TargetTime.Format(time.RFC3339Nano), meta.EndTime.Format(time.RFC3339Nano))
+	}
+
 	archiveDir := opts.ArchiveDir
 	if archiveDir == "" {
 		archiveDir = m.config.ArchiveDir
 	}
-
-	// Find WAL segments needed for recovery
 	archiver := &Archiver{config: &Config{ArchiveDir: archiveDir}}
-	segments, err := archiver.FindSegmentsForPITR(meta.StartLSN, opts.TargetTime, opts.TargetLSN)
+	segments, err := archiver.ListArchivedSegments()
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
 
-	if len(segments) == 0 {
-		return 0, meta.EndLSN, nil
-	}
-
-	// Copy WAL segments to target WAL directory
-	walDir := filepath.Join(opts.TargetDir, "wal")
-	if err := os.MkdirAll(walDir, 0755); err != nil {
-		return 0, 0, err
-	}
-
-	var lastLSN uint64
-	appliedCount := 0
-
+	done := false
 	for _, seg := range segments {
-		// Copy segment to recovery WAL directory
-		srcPath := seg.Path
+		if done || opts.TargetLSN != nil && log.Next() >= wal.LSN(*opts.TargetLSN) {
+			break
+		}
+		if wal.LSN(seg.LSN) <= log.Next() {
+			continue
+		}
+		path := seg.Path
 		if opts.RestoreCommand != "" {
-			// Use restore command to retrieve archived segment
-			srcPath, err = m.retrieveArchivedSegment(seg.Name, opts.RestoreCommand)
-			if err != nil {
-				return appliedCount, lastLSN, fmt.Errorf("retrieve %s: %w", seg.Name, err)
+			if path, err = m.retrieveArchivedSegment(seg.Name, opts.RestoreCommand); err != nil {
+				return fmt.Errorf("retrieve %s: %w", seg.Name, err)
 			}
 		}
-
-		dstPath := filepath.Join(walDir, "wal.log")
-		if err := copyFile(srcPath, dstPath); err != nil {
-			return appliedCount, lastLSN, fmt.Errorf("copy %s: %w", seg.Name, err)
+		before := log.Next()
+		if done, err = appendSegment(log, path, opts, result); err != nil {
+			return fmt.Errorf("%s: %w", seg.Name, err)
 		}
-
-		// Open WAL for replay
-		walMgr, err := wal.Open(walDir)
-		if err != nil {
-			return appliedCount, lastLSN, fmt.Errorf("open wal: %w", err)
+		if log.Next() > before {
+			result.WALSegmentsApplied++
 		}
-
-		// Check if we should stop based on target
-		if opts.TargetLSN != nil && seg.LSN >= *opts.TargetLSN {
-			_ = walMgr.Close()
-			break
-		}
-		if opts.TargetTime != nil && seg.Timestamp.After(*opts.TargetTime) {
-			_ = walMgr.Close()
-			break
-		}
-
-		lastLSN = seg.LSN
-		appliedCount++
-		_ = walMgr.Close()
+	}
+	result.RestoredLSN = uint64(log.Next())
+	if !done && opts.TargetLSN != nil && log.Next() < wal.LSN(*opts.TargetLSN) {
+		return fmt.Errorf("target LSN %d is not in the archive, which ends at %d", *opts.TargetLSN, log.Next())
+	}
+	if err := log.Finish(walPath); err != nil {
+		return err
 	}
 
 	// Write recovery configuration
-	recoveryConf := RecoveryConfig{
+	return writeRecoveryConfig(opts.TargetDir, &RecoveryConfig{
 		TargetTime:      opts.TargetTime,
 		TargetLSN:       opts.TargetLSN,
 		RestoreFinished: true,
-	}
-	if err := writeRecoveryConfig(opts.TargetDir, &recoveryConf); err != nil {
-		return appliedCount, lastLSN, err
-	}
+	})
+}
 
-	return appliedCount, lastLSN, nil
+// appendSegment copies records from an archived segment to log, starting where
+// log ends. It returns true once it has reached the target.
+func appendSegment(log *wal.SegmentWriter, path string, opts RestoreOptions, result *RestoreResult) (bool, error) {
+	it, err := wal.OpenReader(path, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = it.Close() }()
+	if it.Base() > log.Next() {
+		return false, fmt.Errorf("records from LSN %d to %d are missing from the archive", log.Next(), it.Base())
+	}
+	for {
+		rec, err := it.Next()
+		if err != nil || rec == nil {
+			return false, err
+		}
+		if rec.LSN < log.Next() {
+			continue
+		}
+		if opts.TargetLSN != nil && rec.LSN >= wal.LSN(*opts.TargetLSN) {
+			return true, nil
+		}
+		if at, ok := rec.CommitTime(); ok {
+			if opts.TargetTime != nil && at.After(*opts.TargetTime) {
+				return true, nil
+			}
+			result.RestoredTime = at
+		}
+		switch rec.Type {
+		case wal.RecordSchemaChange:
+			return false, fmt.Errorf("tables were created, altered or dropped after the backup, at LSN %d (last commit before that: %s); "+
+				"restore to that LSN or earlier, or use a backup taken after the change",
+				rec.LSN, result.RestoredTime.Format(time.RFC3339Nano))
+		case wal.RecordCheckpointBegin, wal.RecordCheckpointEnd:
+			// The backup's pages do not reflect this checkpoint, so recovery
+			// must not start from it.
+			rec.Type = wal.RecordPadding
+		}
+		if err := log.Write(rec); err != nil {
+			return false, err
+		}
+	}
 }
 
 func (m *Manager) retrieveArchivedSegment(segName, restoreCmd string) (string, error) {

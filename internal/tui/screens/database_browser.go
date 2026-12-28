@@ -145,8 +145,12 @@ func (db *DatabaseBrowser) refreshFromCatalog() {
 	}
 
 	tableRows := db.sysCatalog.GetTables()
+	name := "default"
+	if cat := db.sysCatalog.GetCatalog(); cat != nil && cat.Database() != "" {
+		name = cat.Database()
+	}
 	realDatabase := Database{
-		Name:   "default",
+		Name:   name,
 		Tables: make([]Table, 0, len(tableRows)),
 		Size:   0,
 	}

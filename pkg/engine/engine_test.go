@@ -116,6 +116,69 @@ func TestDurableSurvivesReopen(t *testing.T) {
 	}
 }
 
+// TestDurableMultipleCommittedTransactionsSurviveReopen is a regression
+// test for AUDIT_2026-10.md finding S1: txn.Manager is purely in-memory
+// and starts empty on every restart, so without restoring which
+// transactions actually committed, rows written by anything other than
+// the very first post-restart transaction become invisible — the
+// single-insert TestDurableSurvivesReopen above passes even with the bug
+// present, purely because TxID reuse coincidentally makes the first
+// post-restart transaction "self-own" that one row. This test commits
+// three separate transactions, each on its own row, before restarting.
+func TestDurableMultipleCommittedTransactionsSurviveReopen(t *testing.T) {
+	dir := t.TempDir()
+
+	db, err := Open(Config{DataDir: dir, Durable: true})
+	if err != nil {
+		t.Fatalf("Open #1: %v", err)
+	}
+	s := db.NewSession()
+	mustExec(t, s, `CREATE DATABASE d`)
+	mustExec(t, s, `USE d`)
+	mustExec(t, s, `CREATE TABLE k (id INT PRIMARY KEY, v TEXT)`)
+	mustExec(t, s, `INSERT INTO k (id, v) VALUES (1, 'first')`)
+	mustExec(t, s, `INSERT INTO k (id, v) VALUES (2, 'second')`)
+	mustExec(t, s, `INSERT INTO k (id, v) VALUES (3, 'third')`)
+	s.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
+	}
+
+	db2, err := Open(Config{DataDir: dir, Durable: true})
+	if err != nil {
+		t.Fatalf("Open #2 (recovery) failed: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	s2 := db2.NewSession()
+	defer s2.Close()
+	mustExec(t, s2, `USE d`)
+	res, err := s2.ExecuteSQL(`SELECT id, v FROM k ORDER BY id`)
+	if err != nil {
+		t.Fatalf("select after reopen: %v", err)
+	}
+	if len(res.Rows) != 3 {
+		t.Fatalf("expected all 3 separately-committed rows to survive reopen, got %d", len(res.Rows))
+	}
+	wantVals := []string{"first", "second", "third"}
+	for i, row := range res.Rows {
+		if row[1].Text != wantVals[i] {
+			t.Errorf("row %d: want %q, got %q", i, wantVals[i], row[1].Text)
+		}
+	}
+
+	// A new post-restart transaction must still work correctly and not
+	// collide with (or falsely inherit visibility of) a restored TxID.
+	mustExec(t, s2, `INSERT INTO k (id, v) VALUES (4, 'post-restart')`)
+	res2, err := s2.ExecuteSQL(`SELECT id, v FROM k ORDER BY id`)
+	if err != nil {
+		t.Fatalf("select after post-restart insert: %v", err)
+	}
+	if len(res2.Rows) != 4 {
+		t.Fatalf("expected 4 rows after a post-restart insert, got %d", len(res2.Rows))
+	}
+}
+
 // TestDurableRollbackDiscardedOnReopen checks the other direction: an explicitly
 // rolled-back write must not reappear after recovery.
 func TestDurableRollbackDiscardedOnReopen(t *testing.T) {

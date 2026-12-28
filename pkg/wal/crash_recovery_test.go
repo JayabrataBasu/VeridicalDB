@@ -92,10 +92,10 @@ func TestCrashRecoverySimulation(t *testing.T) {
 		}
 
 		// Verify stats
-		// Note: Recovery starts from checkpoint, so tx1 (committed before checkpoint)
-		// is not counted in winners. Only tx2 is counted.
-		if stats.WinnersCount != 1 {
-			t.Errorf("expected 1 committed transaction (after checkpoint), got %d", stats.WinnersCount)
+		// Redo starts from the checkpoint, but tx1 (committed before it) must
+		// still be a winner, or its rows would be invisible after recovery.
+		if stats.WinnersCount != 2 {
+			t.Errorf("expected 2 committed transactions, got %d", stats.WinnersCount)
 		}
 		if stats.LosersCount != 1 {
 			t.Errorf("expected 1 loser transaction, got %d", stats.LosersCount)

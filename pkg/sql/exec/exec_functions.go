@@ -12,6 +12,9 @@ import (
 
 // evalFunction evaluates a function call expression.
 func evalFunction(name string, args []catalog.Value) (catalog.Value, error) {
+	if result, ok, err := evalFloatFunction(name, args); ok {
+		return result, err
+	}
 	switch strings.ToUpper(name) {
 	case "COALESCE":
 		// COALESCE returns the first non-NULL argument

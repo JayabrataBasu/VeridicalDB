@@ -2,6 +2,8 @@
 package lex
 
 import (
+	"strings"
+
 	"unicode"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
@@ -238,8 +240,11 @@ func (l *Lexer) NextToken() token.Token {
 		return tok
 	case '\'':
 		tok.Pos = l.pos
-		tok.Literal = l.readString()
+		var closed bool
 		tok.Type = token.TOKEN_STRING
+		if tok.Literal, closed = l.readString(); !closed {
+			tok.Type = token.TOKEN_ILLEGAL
+		}
 		return tok
 	default:
 		if isLetter(l.ch) {
@@ -251,6 +256,9 @@ func (l *Lexer) NextToken() token.Token {
 			tok.Pos = l.pos
 			tok.Literal = l.readNumber()
 			tok.Type = token.TOKEN_INT
+			if strings.Contains(tok.Literal, ".") {
+				tok.Type = token.TOKEN_FLOAT
+			}
 			return tok
 		} else {
 			tok = token.Token{Type: token.TOKEN_ILLEGAL, Literal: string(l.ch), Pos: l.pos}
@@ -275,6 +283,12 @@ func (l *Lexer) readNumber() string {
 	}
 	for isDigit(l.ch) {
 		l.readChar()
+	}
+	if l.ch == '.' && isDigit(l.peekChar()) {
+		l.readChar()
+		for isDigit(l.ch) {
+			l.readChar()
+		}
 	}
 	return l.input[pos:l.pos]
 }
@@ -305,20 +319,24 @@ func (l *Lexer) readDollarQuote() string {
 	return content
 }
 
-func (l *Lexer) readString() string {
+// readString reads a string in single quotes. As in standard SQL, a quote inside
+// it is written twice and a backslash has no special meaning: that is what
+// PostgreSQL clients rely on to quote values safely.
+func (l *Lexer) readString() (value string, closed bool) {
 	l.readChar() // consume opening quote
 	pos := l.pos
-	for l.ch != '\'' && l.ch != 0 {
-		if l.ch == '\\' && l.peekChar() == '\'' {
-			l.readChar() // skip escape
+	for l.ch != 0 {
+		if l.ch == '\'' {
+			if l.peekChar() != '\'' {
+				value = l.input[pos:l.pos]
+				l.readChar() // consume closing quote
+				return strings.ReplaceAll(value, "''", "'"), true
+			}
+			l.readChar() // a doubled quote stands for one
 		}
 		l.readChar()
 	}
-	str := l.input[pos:l.pos]
-	if l.ch == '\'' {
-		l.readChar() // consume closing quote
-	}
-	return str
+	return l.input[pos:l.pos], false
 }
 
 func isLetter(ch byte) bool {

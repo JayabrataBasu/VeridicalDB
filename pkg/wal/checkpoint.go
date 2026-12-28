@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -20,6 +21,16 @@ type Checkpointer struct {
 
 	// pageFlusher is called to flush dirty pages during checkpoint
 	pageFlusher func() error
+
+	// statusSaver durably stores the transaction status. Without one the WAL
+	// is never truncated.
+	statusSaver func(status []byte) error
+
+	// keepFrom returns the oldest LSN still needed by others, if any.
+	keepFrom func() (LSN, bool)
+
+	// onError is told of failures of background checkpoints.
+	onError func(error)
 
 	// lastCheckpointLSN is the LSN of the last completed checkpoint
 	lastCheckpointLSN LSN
@@ -52,6 +63,29 @@ func (c *Checkpointer) SetPageFlusher(flusher func() error) {
 	c.pageFlusher = flusher
 }
 
+// SetStatusSaver sets the function that durably stores which transactions have
+// committed (see txn.Manager.SaveStatus), and lets checkpoints truncate the WAL.
+func (c *Checkpointer) SetStatusSaver(save func(status []byte) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.statusSaver = save
+}
+
+// SetKeepFrom sets a function that returns the oldest LSN that truncation must
+// keep. It returns false if there is no limit.
+func (c *Checkpointer) SetKeepFrom(keepFrom func() (LSN, bool)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.keepFrom = keepFrom
+}
+
+// SetErrorHandler sets a function called when a background checkpoint fails.
+func (c *Checkpointer) SetErrorHandler(onError func(error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onError = onError
+}
+
 // SetCheckpointInterval sets the interval between automatic checkpoints.
 func (c *Checkpointer) SetCheckpointInterval(interval time.Duration) {
 	c.mu.Lock()
@@ -72,9 +106,10 @@ func (c *Checkpointer) LastCheckpointLSN() LSN {
 // The checkpoint process:
 // 1. Write CHECKPOINT_BEGIN record
 // 2. Record all active transactions
-// 3. Flush dirty pages to disk
+// 3. Flush dirty pages to disk, and save which transactions committed
 // 4. Write CHECKPOINT_END record with active transaction list
 // 5. Flush WAL to ensure checkpoint is durable
+// 6. Remove the records before CHECKPOINT_BEGIN from the WAL
 func (c *Checkpointer) Checkpoint() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -84,7 +119,9 @@ func (c *Checkpointer) Checkpoint() error {
 		TxID: 0, // Checkpoint is not part of any transaction
 		Type: RecordCheckpointBegin,
 	}
+	c.txnLogger.finishing.Lock()
 	beginLSN, err := c.wal.Append(beginRec)
+	c.txnLogger.finishing.Unlock()
 	if err != nil {
 		return fmt.Errorf("checkpoint begin: %w", err)
 	}
@@ -96,6 +133,12 @@ func (c *Checkpointer) Checkpoint() error {
 	if c.pageFlusher != nil {
 		if err := c.pageFlusher(); err != nil {
 			return fmt.Errorf("flush pages: %w", err)
+		}
+	}
+
+	if c.statusSaver != nil {
+		if err := c.statusSaver(c.txnLogger.txnMgr.SaveStatus()); err != nil {
+			return fmt.Errorf("save transaction status: %w", err)
 		}
 	}
 
@@ -134,7 +177,17 @@ func (c *Checkpointer) Checkpoint() error {
 	c.lastCheckpointLSN = beginLSN
 	c.wal.SetCheckpointLSN(beginLSN)
 
-	return nil
+	// Step 6: Truncate
+	if c.statusSaver == nil {
+		return nil
+	}
+	keep := beginLSN
+	if c.keepFrom != nil {
+		if lsn, ok := c.keepFrom(); ok {
+			keep = min(keep, lsn)
+		}
+	}
+	return c.wal.Truncate(keep)
 }
 
 // StartBackground starts the background checkpointer.
@@ -156,7 +209,14 @@ func (c *Checkpointer) StartBackground() {
 		for {
 			select {
 			case <-ticker.C:
-				_ = c.Checkpoint() // Ignore errors in background
+				if err := c.Checkpoint(); err != nil && !errors.Is(err, ErrWALClosed) {
+					c.mu.Lock()
+					onError := c.onError
+					c.mu.Unlock()
+					if onError != nil {
+						onError(err)
+					}
+				}
 			case <-c.stopChan:
 				return
 			}

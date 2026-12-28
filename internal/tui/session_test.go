@@ -3,6 +3,7 @@ package tui
 import (
 	"testing"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
 )
@@ -25,12 +26,14 @@ func (s *stubSession) CurrentDatabase() string                      { return "te
 func (s *stubSession) Catalog() *catalog.Catalog                    { return nil }
 func (s *stubSession) GetDatabaseManager() *catalog.DatabaseManager { return nil }
 func (s *stubSession) ShardMetricsProvider() exec.MetricsProvider   { return nil }
+func (s *stubSession) Users() *auth.UserCatalog                     { return nil }
+func (s *stubSession) DataDir() string                              { return "" }
 
 func TestModelAcceptsStubSession(t *testing.T) {
 	var _ Session = (*stubSession)(nil)
 
 	stub := &stubSession{result: &exec.Result{Columns: []string{"x"}, Rows: [][]catalog.Value{{catalog.NewInt32(1)}}}}
-	m := New(stub)
+	m := New(stub, nil)
 	if m.GetSession() != stub {
 		t.Fatal("Model did not retain the injected Session")
 	}

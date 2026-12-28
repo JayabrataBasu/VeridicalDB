@@ -158,8 +158,13 @@ func TestAutomaticCheckpoint(t *testing.T) {
 	checkpointer.StartBackground()
 	defer checkpointer.StopBackground()
 
-	// Wait for a checkpoint
-	time.Sleep(200 * time.Millisecond)
+	// Poll for a checkpoint to run instead of sleeping a fixed duration
+	// and hoping it was long enough — a fixed sleep is flaky under CI
+	// load. See AUDIT_2026-10.md finding T5.
+	deadline := time.Now().Add(2 * time.Second)
+	for checkpointer.LastCheckpointLSN() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	// Verify
 	if checkpointer.LastCheckpointLSN() == 0 {

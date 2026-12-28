@@ -128,123 +128,36 @@ func computeWindowFunction(wf *ast.WindowFuncExpr, rows [][]catalog.Value, schem
 				result[rowIdx] = catalog.NewInt64(bucket)
 			}
 
-		case "SUM":
-			// SUM with frame support
-			if len(wf.Args) != 1 {
-				return nil, fmt.Errorf("SUM requires exactly 1 argument")
-			}
-			colRef, ok := wf.Args[0].(*ast.ColumnRef)
-			if !ok {
-				return nil, fmt.Errorf("SUM argument must be a column reference")
-			}
-			_, colIdx := schema.ColumnByName(colRef.Name)
-			if colIdx < 0 {
-				return nil, fmt.Errorf("unknown column: %s", colRef.Name)
-			}
-
-			// Use frame bounds for each row
-			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
-				if startIdx < 0 {
-					result[rowIdx] = catalog.Null(catalog.TypeInt64)
-				} else {
-					sum := computeFrameSum(rows, rowIndices, colIdx, startIdx, endIdx)
-					result[rowIdx] = catalog.NewInt64(sum)
+		case "SUM", "COUNT", "AVG", "MIN", "MAX":
+			colIdx := -1 // COUNT(*)
+			if fn := strings.ToUpper(wf.Function); fn != "COUNT" || len(wf.Args) > 0 {
+				if len(wf.Args) != 1 {
+					return nil, fmt.Errorf("%s requires exactly 1 argument", fn)
 				}
-			}
-
-		case "COUNT":
-			// COUNT with frame support
-			colIdx := -1 // -1 means COUNT(*)
-			if len(wf.Args) == 1 {
-				if colRef, ok := wf.Args[0].(*ast.ColumnRef); ok {
-					_, colIdx = schema.ColumnByName(colRef.Name)
+				colRef, ok := wf.Args[0].(*ast.ColumnRef)
+				if !ok {
+					return nil, fmt.Errorf("%s argument must be a column reference", fn)
 				}
-			}
-
-			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
-				if startIdx < 0 {
-					result[rowIdx] = catalog.NewInt64(0)
-				} else {
-					count := computeFrameCount(rows, rowIndices, colIdx, startIdx, endIdx, colIdx < 0)
-					result[rowIdx] = catalog.NewInt64(count)
-				}
-			}
-
-		case "AVG":
-			// AVG with frame support
-			if len(wf.Args) != 1 {
-				return nil, fmt.Errorf("AVG requires exactly 1 argument")
-			}
-			colRef, ok := wf.Args[0].(*ast.ColumnRef)
-			if !ok {
-				return nil, fmt.Errorf("AVG argument must be a column reference")
-			}
-			_, colIdx := schema.ColumnByName(colRef.Name)
-			if colIdx < 0 {
-				return nil, fmt.Errorf("unknown column: %s", colRef.Name)
-			}
-
-			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
-				if startIdx < 0 {
-					result[rowIdx] = catalog.Null(catalog.TypeInt64)
-				} else {
-					sum := computeFrameSum(rows, rowIndices, colIdx, startIdx, endIdx)
-					count := computeFrameCount(rows, rowIndices, colIdx, startIdx, endIdx, false)
-					if count > 0 {
-						result[rowIdx] = catalog.NewInt64(sum / count)
-					} else {
-						result[rowIdx] = catalog.Null(catalog.TypeInt64)
+				if fn != "COUNT" || colRef.Name != "*" {
+					if _, colIdx = schema.ColumnByName(colRef.Name); colIdx < 0 {
+						return nil, fmt.Errorf("unknown column: %s", colRef.Name)
 					}
 				}
 			}
 
-		case "MIN":
-			// MIN with frame support
-			if len(wf.Args) != 1 {
-				return nil, fmt.Errorf("MIN requires exactly 1 argument")
-			}
-			colRef, ok := wf.Args[0].(*ast.ColumnRef)
-			if !ok {
-				return nil, fmt.Errorf("MIN argument must be a column reference")
-			}
-			_, colIdx := schema.ColumnByName(colRef.Name)
-			if colIdx < 0 {
-				return nil, fmt.Errorf("unknown column: %s", colRef.Name)
-			}
-
 			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
-				if startIdx < 0 {
-					result[rowIdx] = catalog.Null(catalog.TypeInt64)
-				} else {
-					result[rowIdx] = computeFrameMin(rows, rowIndices, colIdx, startIdx, endIdx)
+				var state aggregatorState
+				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd, rows, rowIndices, orderByIndices)
+				if startIdx >= 0 {
+					for _, r := range rowIndices[startIdx:max(startIdx, min(endIdx+1, len(rowIndices)))] {
+						if colIdx < 0 {
+							state.count++
+						} else if err := state.add(wf.Function, rows[r][colIdx]); err != nil {
+							return nil, err
+						}
+					}
 				}
-			}
-
-		case "MAX":
-			// MAX with frame support
-			if len(wf.Args) != 1 {
-				return nil, fmt.Errorf("MAX requires exactly 1 argument")
-			}
-			colRef, ok := wf.Args[0].(*ast.ColumnRef)
-			if !ok {
-				return nil, fmt.Errorf("MAX argument must be a column reference")
-			}
-			_, colIdx := schema.ColumnByName(colRef.Name)
-			if colIdx < 0 {
-				return nil, fmt.Errorf("unknown column: %s", colRef.Name)
-			}
-
-			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
-				if startIdx < 0 {
-					result[rowIdx] = catalog.Null(catalog.TypeInt64)
-				} else {
-					result[rowIdx] = computeFrameMax(rows, rowIndices, colIdx, startIdx, endIdx)
-				}
+				result[rowIdx] = state.result(wf.Function)
 			}
 
 		case "LAG":
@@ -354,7 +267,7 @@ func computeWindowFunction(wf *ast.WindowFuncExpr, rows [][]catalog.Value, schem
 			}
 
 			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
+				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd, rows, rowIndices, orderByIndices)
 				if startIdx < 0 || startIdx > endIdx || startIdx >= len(rowIndices) {
 					result[rowIdx] = catalog.Null(schema.Columns[colIdx].Type)
 				} else {
@@ -377,7 +290,7 @@ func computeWindowFunction(wf *ast.WindowFuncExpr, rows [][]catalog.Value, schem
 			}
 
 			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
+				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd, rows, rowIndices, orderByIndices)
 				if startIdx < 0 || startIdx > endIdx || endIdx >= len(rowIndices) {
 					if endIdx >= len(rowIndices) {
 						endIdx = len(rowIndices) - 1
@@ -428,7 +341,7 @@ func computeWindowFunction(wf *ast.WindowFuncExpr, rows [][]catalog.Value, schem
 
 			// Return the nth value within the frame (1-based)
 			for i, rowIdx := range rowIndices {
-				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd)
+				startIdx, endIdx := getFrameBounds(i, len(rowIndices), wf.Over.FrameType, wf.Over.FrameStart, wf.Over.FrameEnd, rows, rowIndices, orderByIndices)
 				if startIdx < 0 {
 					result[rowIdx] = catalog.Null(schema.Columns[colIdx].Type)
 					continue
@@ -453,14 +366,7 @@ func computeWindowFunction(wf *ast.WindowFuncExpr, rows [][]catalog.Value, schem
 
 // makePartitionKey creates a key for grouping rows by partition columns.
 func makePartitionKey(row []catalog.Value, indices []int) string {
-	if len(indices) == 0 {
-		return "" // All rows in same partition
-	}
-	var parts []string
-	for _, idx := range indices {
-		parts = append(parts, valueToString(row[idx]))
-	}
-	return strings.Join(parts, "|")
+	return rowKey(getOrderByValues(row, indices))
 }
 
 // getOrderByValues extracts the values used for ordering.
@@ -485,27 +391,6 @@ func windowValuesEqual(a, b []catalog.Value) bool {
 	return true
 }
 
-// valueToString converts a value to string for partition key.
-func valueToString(v catalog.Value) string {
-	if v.IsNull {
-		return "NULL"
-	}
-	switch v.Type {
-	case catalog.TypeInt32:
-		return fmt.Sprintf("%d", v.Int32)
-	case catalog.TypeInt64:
-		return fmt.Sprintf("%d", v.Int64)
-	case catalog.TypeText:
-		return v.Text
-	case catalog.TypeBool:
-		return fmt.Sprintf("%t", v.Bool)
-	case catalog.TypeTimestamp:
-		return v.Timestamp.String()
-	default:
-		return "?"
-	}
-}
-
 // getFrameBounds calculates the start and end indices for a window frame.
 // Parameters:
 //   - currentIdx: index of current row within the partition (0-based)
@@ -513,23 +398,42 @@ func valueToString(v catalog.Value) string {
 //   - frameType: "ROWS" or "RANGE" (empty means default)
 //   - frameStart: "UNBOUNDED PRECEDING", "CURRENT ROW", "n PRECEDING", "n FOLLOWING"
 //   - frameEnd: same as frameStart, or empty for single-bound frame
+//   - rows, rowIndices, orderByIndices: needed only for RANGE/default-frame
+//     peer-row handling (see AUDIT_2026-10.md finding Q4) — a CURRENT ROW
+//     bound under RANGE must extend to every row tying on the ORDER BY key,
+//     not just the current row's physical position. Ignored for ROWS.
 //
 // Returns: startIdx, endIdx (inclusive) within the partition
-func getFrameBounds(currentIdx, partitionSize int, frameType, frameStart, frameEnd string) (int, int) {
-	// Default frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+func getFrameBounds(currentIdx, partitionSize int, frameType, frameStart, frameEnd string, rows [][]catalog.Value, rowIndices []int, orderByIndices []int) (int, int) {
+	isRange := frameType != "ROWS"
+
+	// Default frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
 	if frameType == "" || frameStart == "" {
-		return 0, currentIdx
+		end := currentIdx
+		if isRange {
+			end = lastPeerIndex(currentIdx, partitionSize, rows, rowIndices, orderByIndices)
+		}
+		return 0, end
 	}
 
 	startIdx := parseFrameBoundIndex(frameStart, currentIdx, partitionSize, true)
+	if isRange && frameStart == "CURRENT ROW" {
+		startIdx = firstPeerIndex(currentIdx, partitionSize, rows, rowIndices, orderByIndices)
+	}
 
 	// If no end bound specified, use same as start for single-bound frame
 	var endIdx int
 	if frameEnd == "" {
 		// Single bound - frame goes from start to current row
 		endIdx = currentIdx
+		if isRange {
+			endIdx = lastPeerIndex(currentIdx, partitionSize, rows, rowIndices, orderByIndices)
+		}
 	} else {
 		endIdx = parseFrameBoundIndex(frameEnd, currentIdx, partitionSize, false)
+		if isRange && frameEnd == "CURRENT ROW" {
+			endIdx = lastPeerIndex(currentIdx, partitionSize, rows, rowIndices, orderByIndices)
+		}
 	}
 
 	// Clamp to valid bounds
@@ -545,6 +449,34 @@ func getFrameBounds(currentIdx, partitionSize int, frameType, frameStart, frameE
 	}
 
 	return startIdx, endIdx
+}
+
+// firstPeerIndex returns the lowest index in the partition whose ORDER BY
+// values equal row currentIdx's — the start of its peer group under RANGE.
+func firstPeerIndex(currentIdx, partitionSize int, rows [][]catalog.Value, rowIndices []int, orderByIndices []int) int {
+	if len(orderByIndices) == 0 {
+		return 0 // without an order, all rows are peers
+	}
+	currVals := getOrderByValues(rows[rowIndices[currentIdx]], orderByIndices)
+	i := currentIdx
+	for i > 0 && windowValuesEqual(getOrderByValues(rows[rowIndices[i-1]], orderByIndices), currVals) {
+		i--
+	}
+	return i
+}
+
+// lastPeerIndex returns the highest index in the partition whose ORDER BY
+// values equal row currentIdx's — the end of its peer group under RANGE.
+func lastPeerIndex(currentIdx, partitionSize int, rows [][]catalog.Value, rowIndices []int, orderByIndices []int) int {
+	if len(orderByIndices) == 0 {
+		return partitionSize - 1
+	}
+	currVals := getOrderByValues(rows[rowIndices[currentIdx]], orderByIndices)
+	i := currentIdx
+	for i < partitionSize-1 && windowValuesEqual(getOrderByValues(rows[rowIndices[i+1]], orderByIndices), currVals) {
+		i++
+	}
+	return i
 }
 
 // parseFrameBoundIndex converts a frame bound string to an index.
@@ -573,77 +505,4 @@ func parseFrameBoundIndex(bound string, currentIdx, partitionSize int, _ bool) i
 		// Default: current row
 		return currentIdx
 	}
-}
-
-// computeFrameSum calculates the sum of values within a frame.
-func computeFrameSum(rows [][]catalog.Value, rowIndices []int, colIdx int, startIdx, endIdx int) int64 {
-	var sum int64
-	for i := startIdx; i <= endIdx && i < len(rowIndices); i++ {
-		if i < 0 {
-			continue
-		}
-		val := rows[rowIndices[i]][colIdx]
-		if !val.IsNull {
-			switch val.Type {
-			case catalog.TypeInt32:
-				sum += int64(val.Int32)
-			case catalog.TypeInt64:
-				sum += val.Int64
-			}
-		}
-	}
-	return sum
-}
-
-// computeFrameCount calculates the count of non-null values within a frame.
-func computeFrameCount(rows [][]catalog.Value, rowIndices []int, colIdx int, startIdx, endIdx int, countStar bool) int64 {
-	var count int64
-	for i := startIdx; i <= endIdx && i < len(rowIndices); i++ {
-		if i < 0 {
-			continue
-		}
-		if countStar {
-			count++
-		} else {
-			val := rows[rowIndices[i]][colIdx]
-			if !val.IsNull {
-				count++
-			}
-		}
-	}
-	return count
-}
-
-// computeFrameMin finds the minimum value within a frame.
-func computeFrameMin(rows [][]catalog.Value, rowIndices []int, colIdx int, startIdx, endIdx int) catalog.Value {
-	minVal := catalog.Value{IsNull: true}
-	for i := startIdx; i <= endIdx && i < len(rowIndices); i++ {
-		if i < 0 {
-			continue
-		}
-		val := rows[rowIndices[i]][colIdx]
-		if !val.IsNull {
-			if minVal.IsNull || compareValuesForSort(val, minVal) < 0 {
-				minVal = val
-			}
-		}
-	}
-	return minVal
-}
-
-// computeFrameMax finds the maximum value within a frame.
-func computeFrameMax(rows [][]catalog.Value, rowIndices []int, colIdx int, startIdx, endIdx int) catalog.Value {
-	maxVal := catalog.Value{IsNull: true}
-	for i := startIdx; i <= endIdx && i < len(rowIndices); i++ {
-		if i < 0 {
-			continue
-		}
-		val := rows[rowIndices[i]][colIdx]
-		if !val.IsNull {
-			if maxVal.IsNull || compareValuesForSort(val, maxVal) > 0 {
-				maxVal = val
-			}
-		}
-	}
-	return maxVal
 }

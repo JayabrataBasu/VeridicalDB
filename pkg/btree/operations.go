@@ -259,16 +259,45 @@ func (bt *BTree) insertIntoLeaf(leaf *node, key []byte, rid storage.RID) error {
 
 // needsSplit checks if a node needs to be split.
 func (bt *BTree) needsSplit(n *node) bool {
+	size := HeaderSize
+	for i := range n.keys {
+		size += entrySize(n, i)
+	}
+	if size > bt.pageSize {
+		return true
+	}
 	if n.nodeType == NodeTypeLeaf {
 		return int(n.numKeys) > bt.maxKeysPerLeaf
 	}
 	return int(n.numKeys) > bt.maxKeysPerInternal
 }
 
+// entrySize returns an upper bound on the space entry i takes in the page.
+func entrySize(n *node, i int) int {
+	return 2 + len(n.keys[i]) + 12
+}
+
+// splitPoint returns the index that divides a node's entries most evenly by
+// size, leaving at least one on each side. Keys may differ greatly in length,
+// so half the entries need not fit in a page.
+func splitPoint(n *node) int {
+	total := 0
+	for i := range n.keys {
+		total += entrySize(n, i)
+	}
+	left := 0
+	for i := range n.keys {
+		left += entrySize(n, i)
+		if left*2 >= total {
+			return max(1, min(i, len(n.keys)-2))
+		}
+	}
+	return len(n.keys) / 2
+}
+
 // splitLeaf splits a leaf node into two.
 func (bt *BTree) splitLeaf(leaf *node) error {
-	// Find split point (middle)
-	mid := int(leaf.numKeys) / 2
+	mid := splitPoint(leaf)
 
 	// Allocate new page for right leaf
 	rightPageID, err := bt.allocatePage()
@@ -393,7 +422,7 @@ func (bt *BTree) createNewRoot(left *node, key []byte, right *node) error {
 
 // splitInternal splits an internal node.
 func (bt *BTree) splitInternal(n *node) error {
-	mid := int(n.numKeys) / 2
+	mid := splitPoint(n)
 
 	// The key at mid goes up to parent
 	upKey := n.keys[mid]
@@ -447,38 +476,10 @@ func (bt *BTree) splitInternal(n *node) error {
 	return bt.insertIntoParent(n, upKey, rightInternal)
 }
 
-// allocatePage allocates a new page and returns its ID.
-// Simple approach: track next page ID.
+// allocatePage returns the ID of an unused page. Pages are never freed, so that
+// is the one after the last.
 func (bt *BTree) allocatePage() (uint32, error) {
-	// Read through pages to find next available
-	// In a real implementation, we'd have a free list
-	var pageID uint32 = 0
-	buf := make([]byte, bt.pageSize)
-
-	for {
-		err := bt.pager.ReadPage(pageID, buf)
-		if err != nil {
-			// Assume this is EOF - page doesn't exist yet
-			// Initialize as empty
-			for i := range buf {
-				buf[i] = 0
-			}
-			if err := bt.pager.WritePage(pageID, buf); err != nil {
-				return 0, err
-			}
-			return pageID, nil
-		}
-
-		// Check if page is empty/free (node type = 0)
-		if buf[NodeTypeOffset] == 0 {
-			return pageID, nil
-		}
-
-		pageID++
-		if pageID > 1000000 { // Safety limit
-			return 0, fmt.Errorf("btree: too many pages")
-		}
-	}
+	return bt.pager.NumPages()
 }
 
 // Delete removes a key from the tree.

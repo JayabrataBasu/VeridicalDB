@@ -46,40 +46,30 @@ func (h *HelpOverlay) IsVisible() bool {
 
 // Update handles help overlay input
 func (h *HelpOverlay) Update(msg tea.Msg) tea.Cmd {
-	if !h.visible {
-		return nil
-	}
-
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg: // also while hidden
+		h.width = msg.Width
+		h.height = msg.Height
 	case tea.KeyMsg:
+		if !h.visible {
+			return nil
+		}
 		switch msg.String() {
 		case "q", "esc":
 			h.Hide()
 			return nil
 		case "up":
-			if h.scrollPos > 0 {
-				h.scrollPos--
-			}
+			h.scrollPos--
 		case "down":
-			if h.scrollPos < h.contentHeight()-h.height {
-				h.scrollPos++
-			}
+			h.scrollPos++
 		case "home":
 			h.scrollPos = 0
 		case "end":
-			if contentHeight := h.contentHeight(); contentHeight > h.height {
-				h.scrollPos = contentHeight - h.height
-			}
-		case "page-up":
-			h.scrollPos -= (h.height / 2)
-			if h.scrollPos < 0 {
-				h.scrollPos = 0
-			}
-		case "page-down":
-			h.scrollPos += (h.height / 2)
-			if contentHeight := h.contentHeight(); h.scrollPos+h.height > contentHeight {
-				h.scrollPos = contentHeight - h.height
-			}
+			h.scrollPos = h.contentHeight()
+		case "pgup":
+			h.scrollPos -= h.visibleLines()
+		case "pgdown", " ":
+			h.scrollPos += h.visibleLines()
 		case "right", "n":
 			if h.pageIndex < h.totalPages-1 {
 				h.pageIndex++
@@ -91,12 +81,15 @@ func (h *HelpOverlay) Update(msg tea.Msg) tea.Cmd {
 				h.scrollPos = 0
 			}
 		}
-	case tea.WindowSizeMsg:
-		h.width = msg.Width
-		h.height = msg.Height
 	}
-
+	h.scrollPos = max(0, min(h.scrollPos, h.contentHeight()-h.visibleLines()))
 	return nil
+}
+
+// visibleLines is how many lines of content fit between the border, padding,
+// header and footer.
+func (h *HelpOverlay) visibleLines() int {
+	return max(1, h.height-8)
 }
 
 // View renders the help overlay
@@ -123,12 +116,10 @@ func (h *HelpOverlay) View() string {
 
 	// Create scrollable viewport
 	contentLines := strings.Split(content, "\n")
-	visibleLines := contentLines[h.scrollPos : h.scrollPos+h.height-4]
-	if len(visibleLines) > h.height-4 {
-		visibleLines = visibleLines[:h.height-4]
-	}
+	contentLines = contentLines[min(h.scrollPos, len(contentLines)):]
+	contentLines = contentLines[:min(h.visibleLines(), len(contentLines))]
 
-	body := strings.Join(visibleLines, "\n")
+	body := strings.Join(contentLines, "\n")
 
 	// Modal background
 	bgStyle := lipgloss.NewStyle().
@@ -137,8 +128,8 @@ func (h *HelpOverlay) View() string {
 		Background(lipgloss.Color("235")).
 		Foreground(lipgloss.Color("252")).
 		Padding(1, 2).
-		Width(h.width - 4).
-		Height(h.height - 2)
+		Width(max(1, h.width-4)).
+		Height(max(1, h.height-2))
 
 	return bgStyle.Render(
 		lipgloss.JoinVertical(
@@ -173,27 +164,31 @@ func helpPageNavigation() string {
 	return `NAVIGATION & SCREENS
 ═══════════════════════════════════════════════════════════════
 
-Screen Switching:
-  Tab / Shift+Tab .......... Cycle through main screens
-  Alt+1 / Alt+2 / Alt+3 ... Jump to Editor / Results / Dashboard
-  Alt+4 .................... Jump to Database Browser
-
-Arrow Navigation:
-  ↑ / ↓ / ← / → ........... Move cursor/selection
-  Home / End ............... Jump to start/end of list
-  Page Up / Page Down ...... Scroll by page
-  Ctrl+Home / Ctrl+End .... Jump to first/last item
+Home Menu:
+  ↑ / ↓ or k / j ........... Move selection
+  Enter .................... Open selected screen
+  q ........................ Quit
+  Esc / q .................. Back to Home from most screens
 
 Database Browser (Tab/Shift+Tab between panels):
   ↑ / ↓ .................... Navigate within panel
   ← / → .................... Switch between panels
-  Enter .................... Expand/select item
+  Home / End ............... Jump to start/end of list
 
 Results Panel:
-  ↑ / ↓ .................... Navigate rows
-  ← / → .................... Navigate columns
-  Enter .................... View full row details
-  Esc ...................... Back to table view`
+  ↑ / ↓ or PgUp/PgDn/Space . Navigate / page through rows
+  ← / → or h / l ........... Navigate columns
+  Home / End ............... Jump to first/last row
+  Esc / q .................. Back to Home
+
+Users / Backup / History screens:
+  ↑ / ↓ or k / j ........... Navigate list
+  PgUp / PgDn, Home / End .. Scroll / jump
+  r ........................ Refresh
+  Esc / q .................. Back to Home
+
+Note: there is no global Tab/Shift+Tab screen cycling or Alt+1-4 jump
+yet — each screen is reached from the Home menu.`
 }
 
 func helpPageEditor() string {
@@ -201,21 +196,16 @@ func helpPageEditor() string {
 ═══════════════════════════════════════════════════════════════
 
 Query Execution:
-  Ctrl+Enter ............... Execute query
-  Ctrl+Shift+I ............. Execute with plan
-  Ctrl+; ................... Execute and time
+  Ctrl+Enter / Ctrl+R ...... Execute query
+  Ctrl+Up / Ctrl+Down ...... Previous / next query in history
 
 Editing:
-  Ctrl+Z / Ctrl+Y .......... Undo / Redo
-  Ctrl+X / Ctrl+C / Ctrl+V  Cut / Copy / Paste
-  Ctrl+A ................... Select all
-  Ctrl+L ................... Clear editor
-  Ctrl+/ ................... Toggle comment
-
-History & Search:
-  Ctrl+Up / Ctrl+Down ...... Previous / Next query
-  Ctrl+F ................... Find in query
-  Ctrl+H ................... Find & Replace
+  Tab / Shift+Tab .......... Indent / dedent line
+  Ctrl+K or Ctrl+L .......... Clear editor
+  Ctrl+D .................... Duplicate line
+  Ctrl+Shift+K .............. Delete line
+  Alt+Shift+Up/Down ......... Move line up / down
+  Ctrl+P .................... Toggle syntax preview pane
 
 Autocomplete:
   Ctrl+Space ............... Show suggestions
@@ -223,9 +213,12 @@ Autocomplete:
   Enter / Tab .............. Accept suggestion
   Esc ...................... Close autocomplete
 
-Advanced:
-  Tab / Shift+Tab .......... Indent / Dedent
-  Ctrl+Shift+/ ............. Toggle block comment`
+Other:
+  F1 ........................ Show this help
+  Esc ....................... Back to Home
+
+Not yet implemented: undo/redo, cut/copy/paste, find/find-replace,
+line comment toggles, "execute with plan"/"execute and time" shortcuts.`
 }
 
 func helpPageGlobal() string {
@@ -233,30 +226,19 @@ func helpPageGlobal() string {
 ═══════════════════════════════════════════════════════════════
 
 Application Control:
-  q / Ctrl+C ............... Quit application
-  ? / F1 ................... Show this help
-  Ctrl+? ................... Keyboard shortcuts
-  Ctrl+T ................... Tutorial mode
-
-File Operations:
-  Ctrl+S ................... Save query to file
-  Ctrl+O ................... Open query from file
-  Ctrl+Shift+S ............. Save results
-
-Command Mode (prefix with :):
-  :help .................... Show help documentation
-  :status .................. Show connection status
-  :config .................. Show configuration
-  :set ..................... Change settings
-  :exit / :quit ............ Quit application
+  Ctrl+C / Ctrl+Q ........... Quit application
+  F1 ........................ Show this help overlay
+  ? / Ctrl+H ................ The same, except while typing text
+  Ctrl+T ..................... Cycle color theme
+  Ctrl+L ..................... Clear/redraw screen
 
 Export (Results Panel):
-  Ctrl+E ................... Export results
-  (supports CSV, JSON, Excel)
+  Ctrl+E ..................... Export results (CSV/JSON — coming soon)
 
 Tips:
-  • All shortcuts are remappable in ~/.veridicaldb/keybindings.yaml
-  • Use :help <command> for detailed documentation
-  • Press ? in any screen for context-specific help
-  • Vim-mode available: :set keybindings=vim`
+  • Press F1 in any screen for this help overlay
+  • Esc or q returns to the Home menu from almost anywhere
+  • Keybinding customization (a config file, vim-mode presets, a
+    ":" command mode) is a planned feature, not yet implemented —
+    see KEYBOARD_PHILOSOPHY.md for the design.`
 }

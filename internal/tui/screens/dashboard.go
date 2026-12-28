@@ -250,7 +250,7 @@ func (d *Dashboard) View() string {
 	timestampGradient := theme.GradientText(d.lastUpdate.Format("15:04:05"), p.gradientA, p.gradientB)
 	footer := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(p.muted)).
-		Render(fmt.Sprintf("Last updated: %s | Press q to quit, r to refresh", timestampGradient))
+		Render(fmt.Sprintf("Last updated: %s | Updates automatically | q Back", timestampGradient))
 	sections = append(sections, "\n"+footer)
 
 	return lipgloss.JoinVertical(lipgloss.Left, sections...)
@@ -395,7 +395,7 @@ func (d *Dashboard) renderDatabaseMetrics() string {
 
 Databases:   %d
 Tables:      %d
-Total Rows:  %s
+Rows added:  %s
 Data Size:   %s`,
 		title,
 		d.metrics.TotalDatabases,
@@ -626,7 +626,10 @@ func (d *Dashboard) fetchMetrics() tea.Cmd {
 		}
 
 		activeTxns := d.sysCatalog.GetActiveTransactions()
-		tables := d.sysCatalog.GetTables()
+		totalTables := 0
+		if cat := d.sysCatalog.GetCatalog(); cat != nil {
+			totalTables = len(cat.AllTables())
+		}
 
 		// Get real database count from DatabaseManager if available
 		totalDatabases := 1 // default to 1 if no DatabaseManager
@@ -653,8 +656,8 @@ func (d *Dashboard) fetchMetrics() tea.Cmd {
 			RolledBackTxns:     stats.TransactionsAborted,
 
 			TotalDatabases: totalDatabases,
-			TotalTables:    len(tables),
-			TotalRows:      stats.RowsInserted, // proxy until row stats wired
+			TotalTables:    totalTables,
+			TotalRows:      stats.RowsInserted, // since the database was opened
 			DataSize:       d.calculateTotalDataSize(),
 
 			Uptime:        uptime,

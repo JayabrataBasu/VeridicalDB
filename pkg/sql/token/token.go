@@ -14,6 +14,7 @@ const (
 	// Literals
 	TOKEN_IDENT  // identifiers: table names, column names
 	TOKEN_INT    // integer literals
+	TOKEN_FLOAT  // decimal literals such as 3.14
 	TOKEN_STRING // string literals 'hello'
 
 	// Operators and delimiters
@@ -148,6 +149,7 @@ const (
 	// Query analysis
 	TOKEN_EXPLAIN
 	TOKEN_ANALYZE
+	TOKEN_VACUUM
 
 	// CASE WHEN
 	TOKEN_CASE
@@ -437,6 +439,7 @@ var keywords = map[string]TokenType{
 	"EXISTS":            TOKEN_EXISTS,
 	"EXPLAIN":           TOKEN_EXPLAIN,
 	"ANALYZE":           TOKEN_ANALYZE,
+	"VACUUM":            TOKEN_VACUUM,
 	"CASE":              TOKEN_CASE,
 	"WHEN":              TOKEN_WHEN,
 	"THEN":              TOKEN_THEN,

@@ -191,6 +191,7 @@ type SelectColumn struct {
 type AggregateFunc struct {
 	Function string // COUNT, SUM, AVG, MIN, MAX
 	Arg      string // column name or "*" for COUNT(*)
+	Distinct bool   // count or add each value once
 }
 
 // OrderByClause represents an ORDER BY column with direction.
@@ -1016,3 +1017,13 @@ type AnalyzeStmt struct {
 }
 
 func (s *AnalyzeStmt) statementNode() {}
+
+// VacuumStmt represents VACUUM [FULL] [table] statement for MVCC garbage
+// collection. VACUUM reclaims space from dead tuples; VACUUM FULL performs
+// more aggressive compaction. An empty TableName means all tables.
+type VacuumStmt struct {
+	TableName string
+	Full      bool
+}
+
+func (s *VacuumStmt) statementNode() {}

@@ -156,6 +156,17 @@ Manual archiving:
 veridicaldb wal archive
 ```
 
+Notes:
+
+- `wal archive` archives what was logged since the last run. It works while the
+  database is running, or stopped. Run it regularly, e.g. every 15 minutes.
+- **Run it once before the first base backup.** Until the first run the WAL is
+  truncated at checkpoints, and a gap between a backup and the archive makes
+  point-in-time recovery from that backup impossible.
+- After the first run the WAL is kept until archived, so it grows if you stop.
+  To give up archiving, stop the server and delete `wal_archive.json` in the data
+  directory.
+
 Automated/remote archiving:
 
 - Configure `backup.archive_command` in `veridicaldb.yaml` to call `aws s3 cp %p s3://bucket/wal/%f` or similar.
@@ -163,13 +174,13 @@ Automated/remote archiving:
 
 ### Restoring and PITR
 
-Basic restore:
+Restore the database as it was when the backup was taken:
 
 ```bash
 veridicaldb restore /backups/backup_YYYYMMDD_HHMMSS.tar.gz /data/restored
 ```
 
-PITR:
+Restore to a point in time, or to the latest archived state by giving the current time:
 
 ```bash
 veridicaldb restore /backups/backup_YYYYMMDD_HHMMSS.tar.gz /data/restored \
@@ -190,6 +201,12 @@ veridicaldb restore /backups/backup_YYYYMMDD_HHMMSS.tar.gz /data/restored \
 - You can also set `backup.restore_command` in `veridicaldb.yaml` to avoid passing the flag.
 - Pair this with `backup.archive_command` (e.g., `aws s3 cp %p s3://bucket/wal/%f`) to enable remote WAL archiving.
 
+Restore refuses, rather than producing a wrong database, if the target is before
+the end of the backup or an LSN beyond the archive, if part of the archive is
+missing, or if a table was created, dropped or altered on the way. **Take a new
+backup after changing the schema.** Archive a restored database to a different
+`backup.archive_dir`: its history is no longer that of the original.
+
 Operational tips:
 
 - Verify backups after creation: `veridicaldb backup verify /path/to/backup`
@@ -198,7 +215,7 @@ Operational tips:
 
 ### Retention and Pruning
 
-VeridicalDB provides automated retention management for backups and WAL archives.
+Retention is **manual/cron-driven only**: `backup.retention_days` in config is read by the CLI `prune` command, but nothing in the running server prunes on its own (`pkg/backup.RetentionManager`, a background loop, exists in code but has no caller in any binary). Schedule the CLI command yourself — see below.
 
 **Manual pruning:**
 
@@ -245,7 +262,9 @@ backup:
   restore_command: "aws s3 cp s3://my-bucket/wal/%f %p --endpoint-url http://minio:9000"
 ```
 
-**Built-in S3 archiver (programmatic use):**
+**Built-in S3 archiver (programmatic use only — not reachable from `veridicaldb.yaml` or the CLI):**
+
+`backup.S3Archiver` is fully implemented but there is no config field anywhere to enable it from a config file, and no CLI command constructs one. The only way to use it today is to write Go code against the package directly, as below. For config-driven S3 archiving, use `archive_command`/`restore_command` shelling out to the `aws` CLI, as shown above.
 
 ```go
 import "github.com/JayabrataBasu/VeridicalDB/pkg/backup"
@@ -267,9 +286,9 @@ fmt.Println(archiver.GenerateRestoreCommand())
 
 ### Monitoring and Metrics
 
-VeridicalDB exposes backup metrics in Prometheus format for monitoring.
+`pkg/backup/metrics.go` can generate these in Prometheus text format, but **nothing currently feeds it into the live `/metrics` endpoint** — no code path calls `observability.SystemCatalog.AddMetricsProvider` with a `backup.Metrics` instance, so none of the metrics below are actually exposed by a running `--serve` process yet. Treat this list as the intended metric surface, not current behavior, until that wiring exists.
 
-**Key metrics:**
+**Key metrics (not yet exposed over HTTP):**
 
 - `veridicaldb_backup_last_timestamp_seconds` - Unix timestamp of last backup
 - `veridicaldb_backup_duration_seconds` - Duration of last backup
@@ -290,6 +309,9 @@ VeridicalDB exposes backup metrics in Prometheus format for monitoring.
 
 ## 🧰 Troubleshooting & Maintenance
 
+- "data directory is in use by another process" — only one process can open a data directory; connect to the running server instead. `backup basebackup` and `wal archive` do work alongside it.
+- `txn_status` is missing — never delete it: once the WAL has been truncated it is the only record of which transactions committed. Restore from a backup.
+- Clients cannot connect from another machine — set `server.host` to `0.0.0.0` (and enable TLS). This also exposes the observability port, including pprof.
 - "Target directory is not empty" — make sure the restore target is empty or pick a fresh directory.
 - "No archived WAL segments found" — verify `backup.archive_dir` and archive process is active.
 - "Checksum mismatch" — backup may be corrupted; re-run and verify; check transfer integrity.

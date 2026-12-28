@@ -2,23 +2,11 @@ package exec
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 )
-
-// groupKeyString serializes a group key to a string for map lookup.
-func groupKeyString(values []catalog.Value) string {
-	var parts []string
-	for _, v := range values {
-		if v.IsNull {
-			parts = append(parts, "NULL")
-		} else {
-			parts = append(parts, fmt.Sprintf("%v", v.String()))
-		}
-	}
-	return strings.Join(parts, "|")
-}
 
 // deduplicateRows removes duplicate rows from the result set.
 func deduplicateRows(rows [][]catalog.Value) [][]catalog.Value {
@@ -30,7 +18,7 @@ func deduplicateRows(rows [][]catalog.Value) [][]catalog.Value {
 	result := make([][]catalog.Value, 0, len(rows))
 
 	for _, row := range rows {
-		key := rowKeyString(row)
+		key := rowKey(row)
 		if !seen[key] {
 			seen[key] = true
 			result = append(result, row)
@@ -38,19 +26,6 @@ func deduplicateRows(rows [][]catalog.Value) [][]catalog.Value {
 	}
 
 	return result
-}
-
-// rowKeyString creates a string key for deduplication.
-func rowKeyString(row []catalog.Value) string {
-	var parts []string
-	for _, v := range row {
-		if v.IsNull {
-			parts = append(parts, "NULL")
-		} else {
-			parts = append(parts, v.String())
-		}
-	}
-	return strings.Join(parts, "|")
 }
 
 // deduplicateRowsOn removes duplicates based on specific columns (DISTINCT ON).
@@ -80,18 +55,13 @@ func deduplicateRowsOn(rows [][]catalog.Value, distinctCols []string, outputCols
 	result := make([][]catalog.Value, 0, len(rows))
 
 	for _, row := range rows {
-		// Build key from only the DISTINCT ON columns
-		var keyParts []string
+		on := make([]catalog.Value, 0, len(colIndices))
 		for _, idx := range colIndices {
 			if idx < len(row) {
-				if row[idx].IsNull {
-					keyParts = append(keyParts, "NULL")
-				} else {
-					keyParts = append(keyParts, row[idx].String())
-				}
+				on = append(on, row[idx])
 			}
 		}
-		key := strings.Join(keyParts, "|")
+		key := rowKey(on)
 
 		if !seen[key] {
 			seen[key] = true
@@ -102,28 +72,21 @@ func deduplicateRowsOn(rows [][]catalog.Value, distinctCols []string, outputCols
 	return result
 }
 
-// rowKey creates a unique string key for a row (used for duplicate detection in UNION)
+// rowKey returns a string that is the same for two rows if and only if they
+// have the same values, for finding groups and duplicates. NULLs are the same.
 func rowKey(row []catalog.Value) string {
-	var parts []string
+	var key strings.Builder
 	for _, v := range row {
 		if v.IsNull {
-			parts = append(parts, "NULL")
-		} else {
-			switch v.Type {
-			case catalog.TypeInt32:
-				parts = append(parts, fmt.Sprintf("%d", v.Int32))
-			case catalog.TypeInt64:
-				parts = append(parts, fmt.Sprintf("%d", v.Int64))
-			case catalog.TypeText:
-				parts = append(parts, v.Text)
-			case catalog.TypeBool:
-				parts = append(parts, fmt.Sprintf("%t", v.Bool))
-			case catalog.TypeTimestamp:
-				parts = append(parts, v.Timestamp.String())
-			default:
-				parts = append(parts, "?")
-			}
+			key.WriteString("n")
+			continue
 		}
+		text := v.String()
+		if v.Type == catalog.TypeTimestamp {
+			text = strconv.FormatInt(v.Timestamp.UnixNano(), 10)
+		}
+		// The length keeps ("a", "bc") and ("ab", "c") apart.
+		fmt.Fprintf(&key, "%d:%s", len(text), text)
 	}
-	return strings.Join(parts, "|")
+	return key.String()
 }

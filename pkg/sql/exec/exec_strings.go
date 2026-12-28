@@ -20,11 +20,17 @@ func exprToString(expr ast.Expression) string {
 	case *ast.LiteralExpr:
 		switch e.Value.Type {
 		case catalog.TypeText:
-			return fmt.Sprintf("'%s'", e.Value.Text)
+			return "'" + strings.ReplaceAll(e.Value.Text, "'", "''") + "'"
 		case catalog.TypeInt32:
 			return fmt.Sprintf("%d", e.Value.Int32)
 		case catalog.TypeInt64:
 			return fmt.Sprintf("%d", e.Value.Int64)
+		case catalog.TypeFloat64:
+			text := e.Value.String()
+			if !strings.ContainsAny(text, ".e") {
+				text += ".0" // or it would read back as an integer
+			}
+			return text
 		case catalog.TypeBool:
 			if e.Value.Bool {
 				return "TRUE"
@@ -49,7 +55,7 @@ func exprToString(expr ast.Expression) string {
 	case *ast.UnaryExpr:
 		operand := exprToString(e.Expr)
 		if e.Op == token.TOKEN_NOT {
-			return fmt.Sprintf("NOT %s", operand)
+			return fmt.Sprintf("NOT (%s)", operand)
 		}
 		return fmt.Sprintf("-%s", operand)
 
@@ -114,6 +120,15 @@ func exprToString(expr ast.Expression) string {
 		}
 		sb.WriteString(" END")
 		return sb.String()
+
+	case *ast.IsNullExpr:
+		if e.Not {
+			return fmt.Sprintf("%s IS NOT NULL", exprToString(e.Expr))
+		}
+		return fmt.Sprintf("%s IS NULL", exprToString(e.Expr))
+
+	case *ast.CastExpr:
+		return fmt.Sprintf("CAST(%s AS %s)", exprToString(e.Expr), e.TargetType)
 
 	default:
 		return "?"

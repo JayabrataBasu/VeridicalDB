@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/log"
@@ -48,12 +50,31 @@ type Server struct {
 	// newSession produces a fully-wired session per connection (see
 	// ServerConfig.NewSession).
 	newSession func() *exec.Session
+
+	host         string
+	maxConns     int
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	sessions     atomic.Int64 // connections past their startup message
 }
 
 // ServerConfig holds configuration for the pgwire server.
 type ServerConfig struct {
+	Host   string // address to listen on; empty means all interfaces
 	Port   int
 	Logger *log.Logger
+
+	// MaxConnections caps the number of sessions. 0 means no limit.
+	MaxConnections int
+
+	// ReadTimeout limits how long a client may take to log in, and to send the
+	// rest of a message it has begun. Being idle in between is not limited.
+	// 0 means no limit.
+	ReadTimeout time.Duration
+
+	// WriteTimeout limits how long a write to the client may block. 0 means no
+	// limit.
+	WriteTimeout time.Duration
 
 	// NewSession, when set, is the source of per-connection sessions. This is
 	// how callers hand the server a fully-wired session (indexes, triggers,
@@ -86,12 +107,16 @@ func NewServer(cfg ServerConfig) *Server {
 		serverVersion: serverVersion,
 		tlsConfig:     cfg.TLSConfig,
 		newSession:    cfg.NewSession,
+		host:          cfg.Host,
+		maxConns:      cfg.MaxConnections,
+		readTimeout:   cfg.ReadTimeout,
+		writeTimeout:  cfg.WriteTimeout,
 	}
 }
 
 // Start starts the server listening on the specified port.
 func (s *Server) Start(port int) error {
-	addr := fmt.Sprintf(":%d", port)
+	addr := net.JoinHostPort(s.host, strconv.Itoa(port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -147,16 +172,29 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			if s.running.Load() {
 				s.logger.Error("accept error", "error", err)
+				time.Sleep(10 * time.Millisecond) // e.g. out of file descriptors
 			}
 			continue
+		}
+		if s.writeTimeout > 0 {
+			conn = &writeDeadlineConn{Conn: conn, timeout: s.writeTimeout}
 		}
 
 		id := s.connID.Add(1)
 		pgConn := newConn(id, conn, s)
 
+		// Sessions are limited when they start, so that a full server can still
+		// say so, and accept cancel requests. This caps the sockets before that.
 		s.connsMu.Lock()
-		s.conns[id] = pgConn
+		full := s.maxConns > 0 && len(s.conns) >= s.maxConns+extraConns
+		if !full {
+			s.conns[id] = pgConn
+		}
 		s.connsMu.Unlock()
+		if full {
+			_ = conn.Close()
+			continue
+		}
 
 		s.wg.Add(1)
 		go s.handleConnection(pgConn)
@@ -176,17 +214,48 @@ func (s *Server) cancelConnection(pid uint64, secret int32) {
 	}
 }
 
+// extraConns is how many connections may be starting up when the server is full.
+const extraConns = 32
+
+// writeDeadlineConn gives up on a client that does not read what it is sent.
+type writeDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *writeDeadlineConn) Write(p []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}
+
 func (s *Server) handleConnection(c *Conn) {
 	defer s.wg.Done()
 	defer func() {
+		if c.session != nil {
+			c.session.Close() // rolls back an open transaction
+		}
+		if c.counted {
+			s.sessions.Add(-1)
+		}
 		s.connsMu.Lock()
 		delete(s.conns, c.id)
 		s.connsMu.Unlock()
 		c.Close()
 	}()
+	// A bug that one client runs into must not take down the others.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("connection handler panicked", "id", c.id, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
 
 	s.logger.Debug("new connection", "id", c.id, "remote", c.conn.RemoteAddr())
 
+	if s.readTimeout > 0 {
+		_ = c.conn.SetReadDeadline(time.Now().Add(s.readTimeout))
+	}
 	if err := c.handleStartup(); err != nil {
 		s.logger.Error("startup failed", "id", c.id, "error", err)
 		return
@@ -218,6 +287,8 @@ type Conn struct {
 
 	// TLS state
 	tlsActive bool
+
+	counted bool // in server.sessions
 
 	closed atomic.Bool
 }
@@ -404,6 +475,15 @@ func (c *Conn) processStartup(params []byte) error {
 		c.parameters[key] = value
 	}
 
+	c.counted = true
+	if n := c.server.sessions.Add(1); c.server.maxConns > 0 && n > int64(c.server.maxConns) {
+		if err := c.sendError("FATAL", "53300", "sorry, too many clients already"); err != nil {
+			return err
+		}
+		_ = c.bufW.Flush()
+		return fmt.Errorf("connection limit of %d reached", c.server.maxConns)
+	}
+
 	// Create SQL session — fully wired if the caller supplied a factory.
 	if c.server.newSession != nil {
 		c.session = c.server.newSession()
@@ -411,14 +491,20 @@ func (c *Conn) processStartup(params []byte) error {
 		c.session = exec.NewSession(c.server.mtm)
 	}
 
-	// Send AuthenticationOK
-	buf := NewBuffer()
-	buf.WriteInt32(AuthOK)
-	if err := c.writer.WriteMessage(MsgAuthentication, buf.Bytes()); err != nil {
+	if err := c.authenticate(); err != nil {
 		return err
 	}
 
+	// Many clients name some database whether or not the user chose one, so an
+	// unknown name is not an error; a USE statement can follow.
+	if name := c.parameters["database"]; name != "" && c.session.HasDatabaseManager() {
+		if err := c.session.SetCurrentDatabase(name); err != nil {
+			c.server.logger.Info("no database selected", "id", c.id, "reason", err)
+		}
+	}
+
 	// Send ParameterStatus messages
+	buf := NewBuffer()
 	serverParams := map[string]string{
 		"server_version":              c.server.serverVersion,
 		"server_encoding":             "UTF8",
@@ -454,6 +540,64 @@ func (c *Conn) processStartup(params []byte) error {
 	return c.bufW.Flush()
 }
 
+// authenticate performs the PostgreSQL cleartext-password handshake when
+// the connection's session has a user catalog attached, and sends a plain
+// AuthenticationOK when it doesn't (auth disabled — e.g. a bare
+// exec.NewSession(mtm) fallback with no catalog configured).
+func (c *Conn) authenticate() error {
+	userCat := c.session.Users()
+	if userCat == nil {
+		return c.sendAuthOK()
+	}
+
+	username := c.parameters["user"]
+	if username == "" {
+		return c.sendAuthFailure("no PostgreSQL user name specified in startup packet")
+	}
+
+	buf := NewBuffer()
+	buf.WriteInt32(AuthCleartextPassword)
+	if err := c.writer.WriteMessage(MsgAuthentication, buf.Bytes()); err != nil {
+		return err
+	}
+	if err := c.bufW.Flush(); err != nil {
+		return err
+	}
+
+	msgType, payload, err := c.reader.ReadMessage()
+	if err != nil {
+		return fmt.Errorf("read password message: %w", err)
+	}
+	if msgType != MsgPassword {
+		return c.sendAuthFailure(fmt.Sprintf("expected password message, got message type %q", string(msgType)))
+	}
+	password, _ := ReadCString(payload)
+
+	if err := c.session.Authenticate(username, password); err != nil {
+		return c.sendAuthFailure(fmt.Sprintf("password authentication failed for user %q", username))
+	}
+
+	c.server.logger.Info("authenticated", "id", c.id, "user", username)
+	return c.sendAuthOK()
+}
+
+func (c *Conn) sendAuthOK() error {
+	buf := NewBuffer()
+	buf.WriteInt32(AuthOK)
+	return c.writer.WriteMessage(MsgAuthentication, buf.Bytes())
+}
+
+// sendAuthFailure sends a FATAL ErrorResponse and returns an error that
+// causes the caller to close the connection, matching PostgreSQL's
+// behavior of terminating the connection on failed authentication.
+func (c *Conn) sendAuthFailure(message string) error {
+	if err := c.sendError("FATAL", "28P01", message); err != nil {
+		return err
+	}
+	_ = c.bufW.Flush()
+	return fmt.Errorf("authentication failed: %s", message)
+}
+
 func (c *Conn) sendReadyForQuery() error {
 	buf := NewBuffer()
 	if err := buf.WriteByte(c.txnStatus); err != nil {
@@ -464,6 +608,12 @@ func (c *Conn) sendReadyForQuery() error {
 
 func (c *Conn) run() {
 	for !c.closed.Load() {
+		if c.server.readTimeout > 0 {
+			_ = c.conn.SetReadDeadline(time.Time{}) // a client may be idle
+			c.reader.onStart = func() {
+				_ = c.conn.SetReadDeadline(time.Now().Add(c.server.readTimeout))
+			}
+		}
 		msgType, payload, err := c.reader.ReadMessage()
 		if err != nil {
 			if err != io.EOF && !c.closed.Load() {
@@ -482,6 +632,7 @@ func (c *Conn) run() {
 			}
 			if err2 := c.bufW.Flush(); err2 != nil {
 				c.server.logger.Error("bufW.Flush failed", "id", c.id, "error", err2)
+				return // the client is gone
 			}
 		}
 	}
@@ -516,38 +667,29 @@ func (c *Conn) handleMessage(msgType byte, payload []byte) error {
 // handleQuery implements the simple query protocol.
 func (c *Conn) handleQuery(payload []byte) error {
 	query, _ := ReadCString(payload)
-
-	if query == "" {
+	statements := parse.Split(query)
+	if len(statements) == 0 {
 		if err := c.writer.WriteMessage(MsgEmptyQueryResponse, nil); err != nil {
 			return err
 		}
-		if err := c.sendReadyForQuery(); err != nil {
+	}
+	// Each statement is its own transaction unless the client begins one. The
+	// first error ends the message.
+	for _, statement := range statements {
+		result, err := c.session.ExecuteSQL(statement)
+		if err != nil {
+			if err := c.sendError("ERROR", "42000", err.Error()); err != nil {
+				return err
+			}
+			break
+		}
+		if _, _, err := c.sendResult(result, statement, 0, 0); err != nil {
 			return err
 		}
-		return c.bufW.Flush()
 	}
-
-	// Execute the query
-	result, err := c.session.ExecuteSQL(query)
-	if err != nil {
-		if err2 := c.sendError("ERROR", "42000", err.Error()); err2 != nil {
-			c.server.logger.Error("sendError failed", "id", c.id, "error", err2)
-		}
-		if err2 := c.sendReadyForQuery(); err2 != nil {
-			c.server.logger.Error("sendReadyForQuery failed", "id", c.id, "error", err2)
-		}
-		return c.bufW.Flush()
-	}
-
-	// Send results
-	if _, _, err := c.sendResult(result, query, 0, 0); err != nil {
-		return err
-	}
-
 	if err := c.sendReadyForQuery(); err != nil {
 		return err
 	}
-
 	return c.bufW.Flush()
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/screens"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/theme"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/types"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/backup"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -21,6 +22,10 @@ type Model struct {
 
 	// Shared session for database operations
 	session Session
+
+	// Optional backup manager for the Backup screen (nil disables backup
+	// actions there). Not part of Session: backups aren't SQL-session state.
+	backupMgr *backup.Manager
 
 	// Theme configuration (legacy, for compatibility)
 	theme *Theme
@@ -66,8 +71,9 @@ type Model struct {
 	themeIndex int
 }
 
-// New creates a new TUI Model.
-func New(session Session) *Model {
+// New creates a new TUI Model. backupMgr is optional (nil disables the
+// Backup screen's create/delete actions, which then show as unavailable).
+func New(session Session, backupMgr *backup.Manager) *Model {
 	// Initialize icons based on environment
 	InitIcons()
 
@@ -114,6 +120,7 @@ func New(session Session) *Model {
 
 	m := &Model{
 		session:      session,
+		backupMgr:    backupMgr,
 		screenID:     "home",
 		theme:        legacyTheme,
 		themeManager: themeManager,
@@ -139,6 +146,9 @@ func New(session Session) *Model {
 	editorScreen := screens.NewEditorScreen(m)
 	resultsScreen := screens.NewResultsScreen(m)
 	historyScreen := screens.NewQueryHistoryScreen(m)
+	if session != nil {
+		historyScreen.SetDataDir(session.DataDir())
+	}
 
 	m.screens["home"] = homeScreen
 	m.screens["editor"] = editorScreen
@@ -150,8 +160,16 @@ func New(session Session) *Model {
 	m.screens["monitoring"] = NewDashboardAdapter(m)
 
 	// Feature screens
-	m.screens["users"] = screens.NewUsersScreen(m)
-	m.screens["backup"] = screens.NewBackupScreen(m)
+	usersScreen := screens.NewUsersScreen(m)
+	if session != nil {
+		usersScreen.SetUserCatalog(session.Users())
+	}
+	m.screens["users"] = usersScreen
+
+	backupScreen := screens.NewBackupScreen(m)
+	backupScreen.SetBackupManager(backupMgr)
+	m.screens["backup"] = backupScreen
+
 	m.screens["settings"] = NewSettingsScreen(m)
 	m.screens["about"] = NewAboutScreen(m)
 
@@ -212,6 +230,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.ClearScreen
 
 		case "f1", "ctrl+h", "?":
+			// These two are text (or backspace, on some terminals) to an input.
+			if t, ok := m.screen.(textEntry); ok && t.CapturesText() && msg.String() != "f1" {
+				break
+			}
 			if m.helpOverlay != nil {
 				m.helpOverlay.Show()
 				m.statusMessage = ""
@@ -224,7 +246,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if screen, ok := m.screens[msg.ScreenID]; ok {
 			m.screen = screen
 			m.screenID = msg.ScreenID
-			return m, screen.Init()
+			// Only the current screen is told about new window sizes.
+			var resize tea.Cmd
+			m.screen, resize = screen.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height - 3})
+			return m, tea.Batch(resize, m.screen.Init())
 		}
 		m.lastError = "Screen not found: " + msg.ScreenID
 		return m, nil
@@ -281,6 +306,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// textEntry is implemented by screens that have a text input.
+type textEntry interface {
+	CapturesText() bool // whether typed characters go to the input now
+}
+
 // View renders the TUI.
 func (m *Model) View() string {
 	if m.quitting {
@@ -305,6 +335,10 @@ func (m *Model) View() string {
 	// The screen renders itself at the width/height it was handed via
 	// WindowSizeMsg. Do NOT re-wrap it (that corrupts embedded ANSI codes).
 	mainContent := m.screen.View()
+	if m.width > 0 && m.height > 3 {
+		// Cutting off the end of a screen that is too large keeps the bars in view.
+		mainContent = lipgloss.NewStyle().MaxWidth(m.width).MaxHeight(m.height - 3).Render(mainContent)
+	}
 
 	// Status bar state.
 	m.statusBar.SetDatabase(m.currentDBName(), m.session != nil)
@@ -391,7 +425,9 @@ func (m *Model) GetStatus() string {
 	return m.statusMessage
 }
 
-// executeQuery executes a SQL query asynchronously, timing the round trip.
+// executeQuery executes a SQL query asynchronously, timing the round trip,
+// and records it to the TUI's persistent query history (best-effort: a
+// history-write failure never fails the query itself).
 func (m *Model) executeQuery(sqlQuery string) tea.Cmd {
 	session := m.session
 	return func() tea.Msg {
@@ -403,8 +439,14 @@ func (m *Model) executeQuery(sqlQuery string) tea.Cmd {
 		elapsed := time.Since(start)
 
 		if err != nil {
+			m.recordQueryHistory(sqlQuery, elapsed, "error", err.Error(), 0)
 			return screens.QueryCompletedMsg{Error: err, Duration: elapsed}
 		}
+		rowsAffected := int64(result.RowsAffected)
+		if rowsAffected == 0 {
+			rowsAffected = int64(len(result.Rows))
+		}
+		m.recordQueryHistory(sqlQuery, elapsed, "success", "", rowsAffected)
 		return screens.QueryCompletedMsg{
 			Result: &screens.QueryResult{
 				Columns: result.Columns,
@@ -414,6 +456,31 @@ func (m *Model) executeQuery(sqlQuery string) tea.Cmd {
 			Duration: elapsed,
 		}
 	}
+}
+
+// recordQueryHistory appends one entry to the on-disk TUI query history so
+// the History screen reflects queries actually run, not a permanently empty
+// log. dataDir comes from the live session, not a hardcoded path.
+func (m *Model) recordQueryHistory(sqlQuery string, elapsed time.Duration, status, errMsg string, rowsAffected int64) {
+	if m.session == nil {
+		return
+	}
+	dataDir := m.session.DataDir()
+	if dataDir == "" {
+		return
+	}
+	p, err := catalog.NewTUIPersistence(dataDir)
+	if err != nil {
+		return
+	}
+	if err := p.AddQueryToHistory(sqlQuery, elapsed.Milliseconds(), status, errMsg, rowsAffected, m.session.CurrentDatabase()); err != nil {
+		return
+	}
+	// AddQueryToHistory only marks the in-memory record dirty; it must be
+	// flushed explicitly, and each call here opens a fresh TUIPersistence
+	// (nothing keeps one open across the TUI's lifetime), so an unflushed
+	// write would otherwise be silently lost the moment this function returns.
+	_ = p.Save()
 }
 
 // convertRows converts catalog.Value rows to interface{} rows for display.

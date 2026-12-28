@@ -20,6 +20,7 @@ type queryHistoryLoadedMsg struct {
 // QueryHistoryScreen shows recent query history from persistence.
 type QueryHistoryScreen struct {
 	app      types.StyleProvider
+	dataDir  string
 	records  []catalog.QueryRecord
 	selected int
 	scroll   int
@@ -40,6 +41,12 @@ func NewQueryHistoryScreen(app types.StyleProvider) *QueryHistoryScreen {
 		height:   24,
 		loading:  true,
 	}
+}
+
+// SetDataDir injects the real on-disk data directory this screen's
+// persistence file lives under (replacing the previous hardcoded "data").
+func (q *QueryHistoryScreen) SetDataDir(dir string) {
+	q.dataDir = dir
 }
 
 // Init initializes the query history screen.
@@ -147,8 +154,12 @@ func (q *QueryHistoryScreen) maxVisibleRows() int {
 }
 
 func (q *QueryHistoryScreen) loadCmd() tea.Cmd {
+	dataDir := q.dataDir
 	return func() tea.Msg {
-		p, err := catalog.NewTUIPersistence("data")
+		if dataDir == "" {
+			return queryHistoryLoadedMsg{err: fmt.Errorf("no data directory configured")}
+		}
+		p, err := catalog.NewTUIPersistence(dataDir)
 		if err != nil {
 			return queryHistoryLoadedMsg{err: err}
 		}

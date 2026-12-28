@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
 )
@@ -20,4 +21,12 @@ type Session interface {
 	GetDatabaseManager() *catalog.DatabaseManager
 	// ShardMetricsProvider exposes the optional distributed-shard metrics source.
 	ShardMetricsProvider() exec.MetricsProvider
+	// Users exposes the user catalog for the Users screen (nil if auth is
+	// disabled). Mutations go through ExecuteSQL (CREATE/ALTER/DROP USER,
+	// GRANT, REVOKE); this is for listing/inspecting only.
+	Users() *auth.UserCatalog
+	// DataDir reports the on-disk directory this session's tables live in,
+	// for TUI-local persistence (query history, saved queries) that isn't
+	// part of the SQL session itself.
+	DataDir() string
 }

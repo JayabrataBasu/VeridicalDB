@@ -90,16 +90,16 @@ type StorageConfig struct {
 	// PageSize is the size of each page in bytes (default: 8192).
 	PageSize int `json:"page_size" yaml:"page_size"`
 
-	// BufferPoolMB is the buffer-pool size in megabytes.
+	// BufferPoolMB is the buffer-pool size in megabytes (0 = 1000 pages).
 	BufferPoolMB int `json:"buffer_pool_mb" yaml:"buffer_pool_mb"`
 
-	// WalDir is the write-ahead log directory (empty = DataDir/wal).
+	// WalDir has no effect: the write-ahead log is in DataDir. See Unused.
 	WalDir string `json:"wal_dir" yaml:"wal_dir"`
 
-	// WalBufferKB is the in-memory WAL buffer size in kilobytes.
+	// WalBufferKB is the in-memory WAL buffer size in kilobytes (0 = 64).
 	WalBufferKB int `json:"wal_buffer_kb" yaml:"wal_buffer_kb"`
 
-	// CheckpointSec is the background checkpoint interval in seconds.
+	// CheckpointSec is the background checkpoint interval in seconds (0 = 300).
 	CheckpointSec int `json:"checkpoint_sec" yaml:"checkpoint_sec"`
 }
 
@@ -223,6 +223,25 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadFile is like Load, but an error if path is given and does not exist.
+func LoadFile(path string) (*Config, error) {
+	if path != "" {
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("config file: %w", err)
+		}
+	}
+	return Load(path)
+}
+
+// Unused returns a message for every setting that is set but has no effect.
+func (c *Config) Unused() []string {
+	var unused []string
+	if c.Storage.WalDir != filepath.Join(c.Storage.DataDir, "wal") {
+		unused = append(unused, "storage.wal_dir is ignored: the write-ahead log is always in storage.data_dir")
+	}
+	return unused
+}
+
 func parseInto(path string, data []byte, cfg *Config) error {
 	switch filepath.Ext(path) {
 	case ".yaml", ".yml":
@@ -313,6 +332,13 @@ func (c *Config) Validate() error {
 
 	if c.Storage.BufferPoolMB != 0 && c.Storage.BufferPoolMB < 8 {
 		return fmt.Errorf("buffer_pool_mb must be at least 8")
+	}
+
+	if c.Storage.WalBufferKB < 0 {
+		return fmt.Errorf("wal_buffer_kb must not be negative")
+	}
+	if c.Storage.CheckpointSec < 0 {
+		return fmt.Errorf("checkpoint_sec must not be negative")
 	}
 
 	if c.Sharding.Enabled {
