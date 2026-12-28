@@ -1,5 +1,20 @@
 # Plan: Build Beautiful, Extensible VeridicalDB TUI with Bubble Tea
 
+> **Status: original build plan, partially implemented.** Phase 1
+> (editor, results viewer, home menu, theming, session integration) shipped
+> and is accurately described by `TUI_GUIDE.md`. Phase 2's database browser
+> and monitoring dashboard shipped; the Users screen supports real
+> create/delete/grant/revoke/toggle-superuser (as SQL through the session),
+> and the Backup screen supports real create/delete of base backups — both
+> against live data, not a dashboard. Full PITR restore is deliberately not
+> exposed in the TUI (see `OPERATIONS.md`/`TUI_GUIDE.md` for why); CSV/JSON
+> export is still stubbed "coming soon." Phase 3 (plugin architecture,
+> command palette, autocomplete beyond the editor's keyword list, multi-tab,
+> config-file keybindings) has not been built, though panic recovery around
+> the Bubble Tea run loop has. Read this document as backlog/design intent
+> for what's left, not as a description of current behavior — see
+> `2026roadmap.md` for up-to-date status.
+
 Build a production-grade Terminal User Interface using Bubble Tea that provides **comprehensive access to all VeridicalDB capabilities** with convenience and accessibility as core philosophies. The TUI will be modular, themeable, and architected for long-term extensibility. Reuse existing REPL display logic through a shared display package, integrate with VeridicalDB's mature Session API and MVCC engine, and plan for both local single-user and networked multi-user deployment models.
 
 ## Phase Overview: 3 Major Phases

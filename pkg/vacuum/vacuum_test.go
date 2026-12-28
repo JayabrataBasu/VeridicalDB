@@ -430,6 +430,10 @@ func TestManager_VacuumTable(t *testing.T) {
 	if result.TuplesRemoved != 1 {
 		t.Errorf("expected 1 tuple removed, got %d", result.TuplesRemoved)
 	}
+	// The command line prints its summary from the metrics.
+	if m := mgr.GetMetrics(); m.VacuumRunsTotal.Load() != 1 || m.TuplesRemovedTotal.Load() != 1 {
+		t.Errorf("metrics count %d runs and %d tuples removed, want 1 and 1", m.VacuumRunsTotal.Load(), m.TuplesRemovedTotal.Load())
+	}
 }
 
 func TestWorker_IsTupleDead(t *testing.T) {
@@ -448,32 +452,32 @@ func TestWorker_IsTupleDead(t *testing.T) {
 	}
 
 	tests := []struct {
-		name         string
-		xmin         txn.TxID
-		xmax         txn.TxID
-		oldestActive txn.TxID
-		wantDead     bool
+		name     string
+		xmin     txn.TxID
+		xmax     txn.TxID
+		horizon  txn.TxID
+		wantDead bool
 	}{
 		{
-			name:         "live tuple (no xmax)",
-			xmin:         tx1.ID,
-			xmax:         txn.InvalidTxID,
-			oldestActive: txn.InvalidTxID,
-			wantDead:     false,
+			name:     "live tuple (no xmax)",
+			xmin:     tx1.ID,
+			xmax:     txn.InvalidTxID,
+			horizon:  txnMgr.VacuumHorizon(),
+			wantDead: false,
 		},
 		{
-			name:         "dead tuple (committed delete, no active txns)",
-			xmin:         tx1.ID,
-			xmax:         tx2.ID,
-			oldestActive: txn.InvalidTxID,
-			wantDead:     true,
+			name:     "dead tuple (committed delete, no active txns)",
+			xmin:     tx1.ID,
+			xmax:     tx2.ID,
+			horizon:  txnMgr.VacuumHorizon(),
+			wantDead: true,
 		},
 		{
-			name:         "recently dead (delete newer than oldest active)",
-			xmin:         tx1.ID,
-			xmax:         tx2.ID,
-			oldestActive: tx1.ID, // oldest active is before xmax
-			wantDead:     false,  // might still be visible to tx1
+			name:     "recently dead (delete newer than oldest snapshot)",
+			xmin:     tx1.ID,
+			xmax:     tx2.ID,
+			horizon:  tx1.ID, // oldest snapshot is before xmax
+			wantDead: false,  // might still be visible to tx1
 		},
 	}
 
@@ -483,7 +487,7 @@ func TestWorker_IsTupleDead(t *testing.T) {
 				XMin: tt.xmin,
 				XMax: tt.xmax,
 			}
-			got := worker.isTupleDead(header, tt.oldestActive)
+			got := worker.isTupleDead(header, tt.horizon)
 			if got != tt.wantDead {
 				t.Errorf("isTupleDead() = %v, want %v", got, tt.wantDead)
 			}

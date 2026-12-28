@@ -22,6 +22,7 @@ type Pager struct {
 	file     *os.File
 	pageSize int
 	path     string
+	noSync   bool       // page writes return without syncing
 	mu       sync.Mutex // Protects file operations
 
 	// wal is the Write-Ahead Log for durability
@@ -155,7 +156,7 @@ func (p *Pager) WritePage(pageID uint32, buf []byte) error {
 		}
 	}
 
-	return p.file.Sync()
+	return p.syncWrite()
 }
 
 // WritePageWithLSN writes a page and updates its LSN in both the buffer and memory.
@@ -188,7 +189,30 @@ func (p *Pager) WritePageWithLSN(pageID uint32, buf []byte, lsn wal.LSN) error {
 	// Update in-memory pageLSN
 	p.pageLSNs[pageID] = lsn
 
+	return p.syncWrite()
+}
+
+// DisableSync makes page writes return before they are on disk. The caller must
+// call Sync when that matters.
+func (p *Pager) DisableSync() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.noSync = true
+}
+
+func (p *Pager) syncWrite() error {
+	if p.noSync {
+		return nil
+	}
 	return p.file.Sync()
+}
+
+// Truncate removes every page.
+func (p *Pager) Truncate() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pageLSNs = make(map[uint32]wal.LSN)
+	return p.file.Truncate(0)
 }
 
 // Close closes the underlying file.

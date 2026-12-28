@@ -2,8 +2,10 @@ package exec
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
@@ -13,8 +15,8 @@ import (
 // Constraint enforcement for the MVCC insert path. Ported from the pre-MVCC
 // executor.go (validateVarcharLength / validateUniqueConstraints /
 // checkForeignKeys / findConflictingRow) so the shipping path rejects the same
-// violations. All scans go through the MVCC table manager and therefore respect
-// the transaction's snapshot: an in-flight or rolled-back row is not a conflict.
+// violations. Foreign keys are checked against the transaction's snapshot,
+// uniqueness against every row that is or may become current.
 //
 // Plan phase P2.1.
 
@@ -31,10 +33,49 @@ func (e *MVCCExecutor) checkVarcharLengths(schema *catalog.Schema, values []cata
 	return nil
 }
 
+// storeRow stores a row and its index entries, enforcing uniqueness. If replaces
+// is not zero, the row is a new version of the one there, which is deleted.
+func (e *MVCCExecutor) storeRow(meta *catalog.TableMeta, values []catalog.Value, replaces storage.RID, tx *txn.Transaction) error {
+	unique := slices.ContainsFunc(meta.Schema.Columns, func(c catalog.Column) bool { return c.PrimaryKey || c.Unique })
+	if !unique && e.indexMgr != nil {
+		unique = slices.ContainsFunc(e.indexMgr.ListIndexes(meta.QualifiedName()), func(i *btree.IndexMeta) bool { return i.Unique })
+	}
+	if unique {
+		// Otherwise two transactions could both check, then both insert.
+		defer e.mtm.LockInserts(meta)()
+	}
+	if err := e.checkUniqueness(meta.Name, meta.Schema, values, replaces, tx); err != nil {
+		return err
+	}
+	if replaces != (storage.RID{}) {
+		if err := e.mtm.MarkDeleted(replaces, tx); err != nil {
+			return err
+		}
+	}
+	rid, err := e.mtm.Insert(meta.Name, values, tx)
+	if err != nil {
+		return err
+	}
+	if replaces != (storage.RID{}) {
+		e.countRows("update", 1)
+	} else {
+		e.countRows("insert", 1)
+	}
+	return e.addIndexEntries(meta, rid, values, tx)
+}
+
+func (e *MVCCExecutor) countRows(op string, n int) {
+	if e.session != nil && e.session.activity != nil {
+		e.session.activity.RecordRowOp(op, int64(n))
+	}
+}
+
 // checkUniqueness rejects a row that would duplicate an existing primary key or
-// any column-level UNIQUE value. NULLs never conflict. Rows at excludeRID (the
-// pre-image of an UPDATE) are skipped so a row does not collide with itself;
-// pass the zero RID for INSERT.
+// any column-level UNIQUE value. NULLs never conflict. A row of a transaction
+// that is still running does, whether it is being inserted or deleted: which
+// way that ends is not known yet. Rows at excludeRID (the pre-image of an
+// UPDATE) are skipped so a row does not collide with itself; pass the zero RID
+// for INSERT.
 func (e *MVCCExecutor) checkUniqueness(tableName string, schema *catalog.Schema, values []catalog.Value, excludeRID storage.RID, tx *txn.Transaction) error {
 	var pkIdx []int
 	for i, col := range schema.Columns {
@@ -69,8 +110,8 @@ func (e *MVCCExecutor) checkUniqueness(tableName string, schema *catalog.Schema,
 	}
 
 	var violation string
-	err := e.mtm.Scan(tableName, tx, func(row *catalog.MVCCRow) (bool, error) {
-		if row.RID == excludeRID && excludeRID != (storage.RID{}) {
+	err := e.mtm.ScanVersions(tableName, func(row *catalog.MVCCRow) (bool, error) {
+		if row.RID == excludeRID && excludeRID != (storage.RID{}) || !mayBeLive(e.mtm.TxnManager(), row.Header, tx.ID) {
 			return true, nil
 		}
 		for _, c := range checks {
@@ -240,24 +281,13 @@ func (e *MVCCExecutor) applyOnConflictUpdate(
 		newRow[idx] = coerced
 	}
 
-	if err := e.checkVarcharLengths(meta.Schema, newRow); err != nil {
-		return fmt.Errorf("row %d: %w", rowIdx+1, err)
-	}
-	if err := e.checkForeignKeys(meta, newRow, tx); err != nil {
-		return fmt.Errorf("row %d: %w", rowIdx+1, err)
-	}
-
-	if err := e.updateIndexesOnDelete(stmt.TableName, rid, existing, meta.Schema); err != nil {
-		return fmt.Errorf("row %d: %w", rowIdx+1, err)
-	}
-	if err := e.mtm.MarkDeleted(rid, tx); err != nil {
-		return fmt.Errorf("row %d: %w", rowIdx+1, err)
-	}
-	newRID, err := e.mtm.Insert(stmt.TableName, newRow, tx)
-	if err != nil {
-		return fmt.Errorf("row %d: %w", rowIdx+1, err)
-	}
-	if err := e.updateIndexesOnInsert(stmt.TableName, newRID, newRow, meta.Schema); err != nil {
+	// Routed through the shared write-back helper (uniqueness
+	// re-validation and BEFORE/AFTER UPDATE triggers, which this path
+	// used to skip entirely, in addition to the FK/index/MarkDeleted/
+	// Insert handling it already had) instead of a hand-rolled subset of
+	// it — see AUDIT_2026-10.md finding Q7.
+	cands := []mvccUpdateCandidate{{rid: rid, oldRow: existing, newRow: newRow}}
+	if err := e.applyMVCCUpdates(stmt.TableName, meta, cands, tx); err != nil {
 		return fmt.Errorf("row %d: %w", rowIdx+1, err)
 	}
 	return nil

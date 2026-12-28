@@ -25,6 +25,9 @@ const (
 
 var ErrNoSpace = errors.New("no space on page")
 
+// ErrEmptySlot is returned when a RID does not lead to a record.
+var ErrEmptySlot = errors.New("no record in slot")
+
 // initPage prepares a blank page buffer with header initialized.
 func initPage(buf []byte) {
 	// Skip LSN (0-7)
@@ -161,11 +164,11 @@ func insertTupleAt(buf []byte, slot int, data []byte) error {
 func fetchTuple(buf []byte, slot int) ([]byte, error) {
 	slotCount := pageSlotCount(buf)
 	if slot < 0 || slot >= slotCount {
-		return nil, errors.New("invalid slot")
+		return nil, ErrEmptySlot
 	}
 	off, l := getSlot(buf, slot)
 	if l == 0 || off == 0 {
-		return nil, errors.New("slot empty")
+		return nil, ErrEmptySlot
 	}
 	start := int(off)
 	end := start + int(l)
@@ -210,5 +213,27 @@ func updateTupleInPlace(buf []byte, slot int, newData []byte) error {
 	}
 	start := int(off)
 	copy(buf[start:start+len(newData)], newData)
+	return nil
+}
+
+// compactPage moves the tuples of a page together, so the space of emptied
+// slots can be used again. Slot numbers do not change.
+func compactPage(buf []byte) error {
+	old := append([]byte(nil), buf...)
+	freeEnd := len(buf)
+	for slot := 0; slot < pageSlotCount(old); slot++ {
+		off, length := getSlot(old, slot)
+		if off == 0 || length == 0 {
+			continue
+		}
+		start, end := int(off), int(off)+int(length)
+		if end > len(old) || freeEnd-int(length) < headerSize {
+			return errors.New("corrupt slot")
+		}
+		freeEnd -= int(length)
+		copy(buf[freeEnd:], old[start:end])
+		setSlot(buf, slot, uint16(freeEnd), length)
+	}
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(freeEnd))
 	return nil
 }

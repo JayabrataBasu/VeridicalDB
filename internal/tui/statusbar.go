@@ -141,7 +141,9 @@ func (s *StatusBar) View() string {
 			c = t.BrandWarning
 		}
 		label := "OK"
-		if s.queryOK && s.queryRows >= 0 {
+		if !s.queryOK {
+			label = "failed"
+		} else if s.queryRows >= 0 {
 			label = fmt.Sprintf("%d %s", s.queryRows, plural(s.queryRows, "row", "rows"))
 		}
 		right = append(right, styles.FromHex(fmt.Sprintf("%s %s", label, fmtDur(s.queryDuration)), c))

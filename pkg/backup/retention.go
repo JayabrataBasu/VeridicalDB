@@ -269,6 +269,7 @@ func (p *PruneCommand) Execute() (*PruneResult, error) {
 	}
 
 	// List backups to prune
+	var oldestKept uint64 // where the oldest kept backup starts; 0 if none
 	if p.BackupMgr != nil {
 		backups, err := p.BackupMgr.ListBackups()
 		if err != nil {
@@ -289,6 +290,8 @@ func (p *PruneCommand) Execute() (*PruneResult, error) {
 			if shouldDelete {
 				result.BackupsToDelete = append(result.BackupsToDelete, backup.ID)
 				result.BytesToFree += backup.Size
+			} else if oldestKept == 0 || backup.StartLSN < oldestKept {
+				oldestKept = backup.StartLSN
 			}
 		}
 
@@ -310,18 +313,22 @@ func (p *PruneCommand) Execute() (*PruneResult, error) {
 			return nil, fmt.Errorf("list segments: %w", err)
 		}
 
+		var pruneBefore uint64
 		for i, seg := range segments {
 			if len(segments)-i <= p.Policy.MinWALSegments {
 				break
 			}
+			if p.Policy.KeepWALForBackups && seg.LSN >= oldestKept {
+				break
+			}
+			pruneBefore = seg.LSN + 1
 			result.WALSegmentsToDelete = append(result.WALSegmentsToDelete, seg.Name)
 			result.BytesToFree += seg.Size
 		}
 
 		// Actually delete if not dry run
 		if !p.DryRun && len(result.WALSegmentsToDelete) > 0 {
-			lastToKeep := segments[len(segments)-p.Policy.MinWALSegments-1]
-			pruned, err := p.Archiver.PruneArchivedSegments(lastToKeep.LSN + 1)
+			pruned, err := p.Archiver.PruneArchivedSegments(pruneBefore)
 			if err != nil {
 				return result, fmt.Errorf("prune wal: %w", err)
 			}

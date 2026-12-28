@@ -82,6 +82,9 @@ func initializeAutocomplete() *components.AutocompleteManager {
 	return am
 }
 
+// CapturesText reports that typed characters are text here.
+func (e *EditorScreen) CapturesText() bool { return true }
+
 // Init initializes the editor screen
 func (e *EditorScreen) Init() tea.Cmd {
 	return textarea.Blink
@@ -137,8 +140,7 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 
 		// Global key handlers
 		switch msg.String() {
-		// Toggle help with F1 or ?
-		case "f1", "?":
+		case "f1":
 			e.showHelp = !e.showHelp
 			return e, nil
 

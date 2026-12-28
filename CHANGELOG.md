@@ -7,6 +7,224 @@ All notable changes to this project will be documented in this file.
 Structural cleanup and the start of a phased remediation plan (see the
 "VeridicalDB Atlas" document).
 
+### Fixed (2026-12 review)
+
+Durability and recovery
+- Recovery, rollback and VACUUM no longer lose or resurrect rows; a statement
+  that fails inside a transaction is undone as a whole; indexes follow rollbacks
+  and are rebuilt after an unclean shutdown.
+- The WAL is truncated at checkpoints, with commit statuses kept in `txn_status`.
+- `backup basebackup` and `wal archive` work, also on a running server, and
+  `restore` implements `--target-time` and `--target-lsn`. `backup prune` keeps
+  the WAL segments that the remaining backups need.
+- A second process can no longer open a data directory that is in use.
+
+SQL
+- TRUNCATE, RENAME TO, RENAME/DROP COLUMN on indexed tables, and re-creating a
+  dropped table work. Databases are isolated from each other.
+- Decimal literals and arithmetic, in ROUND, FLOOR, CEIL, ABS, SQRT, POWER and
+  MOD too. Text can be stored in JSON columns, and is validated.
+- Any word can be an alias after AS. ORDER BY in a query with window functions
+  accepts output columns, and `SELECT *, <window function>` returns all columns.
+
+Server and tools
+- pgwire: a panic ends only its own connection; a dropped connection rolls back
+  its transaction; `max_connections`, the timeouts and `server.host` are applied;
+  the startup packet's database is selected if it exists.
+- REPL: `\di` lists indexes; `\dt`, `\d` and `\status` show the current database.
+- TUI: opening the help no longer crashes; `?` can be typed; `q` quits from Home;
+  the browser shows the current database; screens fit the window.
+
+Data loss and wrong results
+- **Rows with a DATE value could not be read back and were silently missing from
+  results.** The rows are readable again, but the dates were never stored: they
+  show as NULL and have to be entered again.
+- **Text left over after a statement was ignored**, so `DELETE FROM t WHER id = 1`
+  deleted every row. It is a syntax error now.
+- Directories written before transactions were logged opened with their rows
+  hidden; rows then reappeared as unrelated statements used up the same
+  transaction IDs. All of them are visible from the first start.
+- `''` in a string is a quote and `\` an ordinary character, as clients that
+  escape values expect. The old rules allowed SQL injection.
+- GROUP BY with ORDER BY, LIMIT, DISTINCT or HAVING; views with WHERE, ORDER BY,
+  LIMIT or aggregates; joins of several tables or with aggregates; NOT with NULL;
+  and grouping by values that contain `|` returned wrong results.
+- An explicit NULL is stored as NULL, not as the column's default.
+- UNIQUE holds between concurrent transactions, and `ADD CONSTRAINT UNIQUE (a, b)`
+  applies to the pair. VACUUM removes rows whose INSERT was rolled back.
+- A CHECK constraint that could not be saved correctly broke every later insert.
+- After a failed write to the log nothing more is written, so that the log is not
+  damaged further. Restart to recover.
+
+### Added (2026-12 review)
+
+- FLOAT columns (also REAL and DOUBLE PRECISION), and indexes on FLOAT, DATE and
+  TIMESTAMP. Columnar tables store FLOAT, DATE, TIMESTAMP and JSON.
+- COUNT(DISTINCT x), expressions over aggregates, scalar subqueries in the select
+  list, and several statements in one pgwire message.
+- `buffer_pool_mb`, `wal_buffer_kb` and `checkpoint_sec` are applied.
+- `/metrics` and the Monitoring screen count queries, transactions and rows.
+
+### Changed (check these when upgrading)
+
+- **The server listens on 127.0.0.1 unless `server.host` says otherwise**; it used
+  to ignore the setting and listen on all interfaces. The Docker image sets
+  `VERIDICAL_SERVER_HOST=0.0.0.0`.
+- The first checkpoint converts `wal.log` to a new format that older versions
+  cannot read. Back up the data directory before upgrading.
+- Privileges are enforced on every table a statement touches, and DDL, VACUUM and
+  ANALYZE need the owner or a superuser. Procedures and functions can only be
+  created or dropped by a superuser.
+- DROP DATABASE drops the database's tables. Tables from before databases were
+  isolated stay visible in all of them. Some database names are reserved.
+- DROP COLUMN is refused where another object depends on the column.
+- AVG returns decimals. `SELECT a, COUNT(*) FROM t` without GROUP BY is an error.
+  Timestamps are shown in UTC. A row that cannot be decoded is an error.
+- SERIALIZABLE, READ ONLY, SAVEPOINT, DECIMAL and NUMERIC are refused instead of
+  being ignored or approximated.
+- A `--config` file that does not exist is an error.
+- The buffer pool uses the configured size, 128 MB by default.
+
+### Fixed (pgwire never authenticated anyone; GRANT/REVOKE were never enforced — critical)
+
+- A follow-up codebase audit found that `pkg/pgwire/server.go`'s startup
+  handshake sent `AuthenticationOK` to **every** connecting client
+  unconditionally — no password was ever checked. `Session.Authenticate` had
+  zero production callers, so `Session.currentUser` was always empty, which
+  silently skipped the already-written superuser checks guarding
+  `CREATE USER`/`DROP USER`/`ALTER USER`/`GRANT`/`REVOKE` (they're gated on
+  `currentUser != ""`). Separately, `auth.HasPrivilege`/`CheckAccess` had zero
+  callers anywhere in the SQL executor, so even a correctly-`GRANT`ed,
+  authenticated user had no enforcement on ordinary
+  `SELECT`/`INSERT`/`UPDATE`/`DELETE`. A database that appeared to have full
+  auth/RBAC in fact enforced none of it on any network entry point.
+- Fixed: `Conn.processStartup` (`pkg/pgwire/server.go`) now performs a real
+  PostgreSQL cleartext-password handshake
+  (`AuthenticationCleartextPassword` → client `PasswordMessage` →
+  `Session.Authenticate`) whenever the session has a user catalog attached,
+  rejecting with `FATAL 28P01` and closing the connection on failure.
+  `Session.Execute` (`pkg/sql/exec/session.go`) gained a `checkPrivilege`
+  helper, now called for `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`
+  against the statement's named table whenever an authenticated,
+  non-superuser identity is attached.
+- Verified against the real `--serve` binary via `psql`: wrong password
+  rejected with `FATAL`; correct password connects; a freshly created
+  non-superuser is denied `SELECT`/`INSERT` on a table with no grants;
+  `GRANT SELECT` immediately allows `SELECT` while `INSERT` stays denied;
+  `REVOKE` immediately re-denies. Added `pkg/sql/exec/privilege_test.go` as a
+  regression test. `pkg/pgwire/feature_matrix_test.go` (which uses a real
+  `engine.DB`-backed session) now authenticates with a fixed
+  `VERIDICALDB_DEFAULT_ADMIN_PASSWORD` to complete the real handshake.
+- Deliberately unchanged: the local REPL and TUI never call
+  `Authenticate`/`SetCurrentUser`, so they remain unauthenticated by design —
+  local filesystem access to the data directory is already that entry
+  point's real trust boundary, consistent with the TUI admin-screen decision
+  above. Only the network-facing pgwire listener needed the fix.
+- Not yet covered (see `DESIGN.md` Known Issue #10): privilege checks only
+  look at a statement's primary table, not joined tables, views, or
+  `UPDATE ... FROM` / `DELETE ... USING` secondary tables; DDL
+  (`CREATE TABLE`/`ALTER TABLE`/`CREATE INDEX`) still has no privilege gate
+  for authenticated non-superusers.
+
+### Documented (follow-up audit: config knobs, WAL rotation, sharding, dead code)
+
+- A broader sweep alongside the auth fix found several more "parsed/claimed
+  but not actually wired up" gaps, documented (not yet fixed, except where
+  noted) in `DESIGN.md` Known Issues #7–13 and `2026roadmap.md` items 21–25:
+  `storage.buffer_pool_mb`/`wal_buffer_kb`/`checkpoint_sec` and
+  `server.max_connections`/`read_timeout_sec`/`write_timeout_sec`/`host` are
+  all parsed and validated but never applied; WAL segments never rotate or
+  truncate (`wal.WAL.Truncate` is a documented no-op with zero callers); the
+  sharding coordinator/client side is wired in but the server side
+  (`pkg/shard.ShardNode`) is unreachable from any binary; background
+  archive/checkpoint loops silently swallow all errors; backup retention and
+  backup Prometheus metrics are CLI/code-only, never running automatically or
+  reaching the live `/metrics` endpoint; and a handful of fully dead code
+  paths (`backup.S3Archiver` with no config field to enable it,
+  `vacuum.NewCatalogAdapter`, `SystemCatalog.GetIndexes()`'s always-nil stub,
+  an unreachable `NULLS FIRST/LAST` parser branch) remain from prior work.
+  `OPERATIONS.md` and `config.example.yaml` were annotated with the specific
+  caveats so operators don't assume these knobs take effect.
+
+### Added (TUI: real Users/Backup/History, durability fix)
+
+- The TUI's Users, Backup, and Query History screens were previously
+  **permanently empty in any real deployment**: all three read from a
+  `TUIPersistence` JSON log hardcoded to path `"data"` (not the configured
+  data directory), and nothing in production code ever called the
+  corresponding writers (`LogUserAction`, `LogBackup`, `AddQueryToHistory`
+  had zero callers outside their own file). They are now wired to real data:
+  - **Users** (`internal/tui/screens/users_screen.go`): lists real users via
+    a new `Session.Users() *auth.UserCatalog` / `tui.Session.Users()`
+    accessor; create/delete/grant/revoke/toggle-superuser all run as real SQL
+    (`CREATE USER`, `DROP USER`, `GRANT`, `REVOKE`, `ALTER USER ... SUPERUSER`)
+    through the normal session round-trip, so privilege checks stay
+    centralized in the SQL layer rather than duplicated in the TUI.
+  - **Backup** (`internal/tui/screens/backup_screen.go`): lists/creates/
+    deletes real backups via an injected `*backup.Manager`
+    (`ListBackups`/`CreateBaseBackup`/`DeleteBackup`), sharing the engine's
+    live WAL handle (new `engine.DB.WAL()`/`Checkpoint()` accessors) rather
+    than opening a second one on the same files. Restore/PITR is
+    deliberately **not** exposed here — `Manager.Restore` extracts into a
+    separate target directory, so triggering it against a live session's own
+    data directory would be confusing or unsafe; use `veridicaldb restore`
+    (server stopped) per `OPERATIONS.md` instead.
+  - **Query History** (`internal/tui/screens/query_history.go`): now records
+    every query actually run through the TUI (`Model.recordQueryHistory` in
+    `internal/tui/app.go`) using the session's real data directory
+    (`Session.DataDir()`), instead of a hardcoded `"data"` that read a log
+    nothing wrote to. Also fixed a latent bug in the write path itself:
+    `TUIPersistence.AddQueryToHistory` only marked the record dirty — it
+    never persisted — so the fix calls `.Save()` explicitly after each write.
+  - `pkg/sql/exec.Session` gained `Users()` and `DataDir()`; `tui.New()` now
+    takes an optional `*backup.Manager` second argument.
+- **Durability fix**: the REPL (`internal/cli/repl.go`) and TUI
+  (`cmd/veridicaldb`'s `runTUI`) were opening the engine **without**
+  `Durable: true`, meaning the two primary interactive entry points had no
+  WAL and no crash recovery, contradicting `Readme.md`'s WAL/crash-recovery
+  claims. Both now pass `Durable: true`, matching the new `--serve` mode.
+- Added panic recovery around the TUI's Bubble Tea program run
+  (`cmd/veridicaldb`'s `runTUI`), so a bug in a screen's `Update`/`View`
+  can't crash the process and leave the terminal stuck in alt-screen/raw
+  mode.
+- Fixed the TUI help overlay (`internal/tui/screens/help_overlay.go`)
+  advertising an entire feature set that was never implemented — command
+  mode (`:help`/`:set`/`:status`), a `~/.veridicaldb/keybindings.yaml`
+  remapping file, vim-mode, Excel export, `Alt+1-4` screen jumps, undo/redo —
+  with help text that now describes the keys the TUI actually handles.
+
+### Added (SQL `VACUUM`)
+
+- `VACUUM [FULL] [table]` is now a real SQL statement (`pkg/sql/ast.VacuumStmt`,
+  `pkg/sql/parse.parseVacuum`, `pkg/sql/exec.executeVacuum`), not just the
+  `veridicaldb vacuum run` CLI command. It runs against the session's live
+  `MVCCTableManager` and `txn.Manager`, so dead-tuple visibility reflects
+  actually in-flight transactions — unlike the CLI command, which opens a
+  second, throwaway `TableManager`/`txn.Manager` pair against the same data
+  directory. `pkg/observability.SystemCatalog` gained `AddMetricsProvider`
+  as part of this work (see below) but vacuum metrics aren't wired into it
+  yet, since `VACUUM` still runs synchronously per-statement rather than as
+  a server-resident daemon.
+
+### Added (observability / server convergence)
+
+- `cmd/veridicaldb --serve` starts the pgwire network server together with
+  an observability HTTP server (`/metrics`, `/health`, `/ready`, `/live`,
+  `/debug/pprof/*`) on `server.observability_port` (default 8081). This
+  converges the previously separate, diverged `cmd/server` binary — which
+  had working pgwire/metrics/pprof but was never built by `make build` or
+  the Dockerfile, and wasn't documented in `Readme.md` — into the one CLI
+  binary everything else already uses. `cmd/server` and the now-dead
+  `cli.RunInteractive` compatibility shim it alone called have been
+  removed. `pkg/observability.SystemCatalog` gained `AddMetricsProvider` so
+  additional Prometheus-text sources can be composed into `/metrics`
+  alongside the existing shard-coordinator provider.
+- Also fixed: the TUI's help overlay (`internal/tui/screens/help_overlay.go`)
+  was advertising an entire command-mode/remappable-keybindings/export
+  feature set (`:help`/`:set`/`:status`, `~/.veridicaldb/keybindings.yaml`,
+  Excel export, Alt+1-4 screen jumps, undo/redo, etc.) that was never
+  implemented. It now documents the keys the TUI actually handles.
+
 ### Changed (TUI polish)
 
 - Reworked the Bubble Tea TUI shell. The redundant floating right-hand info

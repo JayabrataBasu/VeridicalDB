@@ -3,6 +3,7 @@ package vacuum
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
@@ -28,8 +29,10 @@ func (w *Worker) Run(ctx context.Context, result *VacuumResult) error {
 		return err
 	}
 
-	// Get the oldest active transaction for visibility checks
-	oldestActive := w.txnMgr.OldestActiveTxID()
+	// Rows deleted by a transaction every snapshot sees as finished are dead.
+	// The oldest active TxID is not enough: that transaction's snapshot may
+	// exclude older ones that have committed since.
+	horizon := w.txnMgr.VacuumHorizon()
 
 	// Process each page
 	for pageID := uint32(0); pageID < uint32(pageCount); pageID++ {
@@ -44,10 +47,9 @@ func (w *Worker) Run(ctx context.Context, result *VacuumResult) error {
 			return err
 		}
 
-		compacted, tuplesRemoved, bytesReclaimed, err := w.processPage(ctx, pageID, oldestActive)
+		compacted, tuplesRemoved, bytesReclaimed, err := w.processPage(ctx, pageID, horizon)
 		if err != nil {
-			// Log error but continue with other pages
-			continue
+			return fmt.Errorf("page %d: %w", pageID, err)
 		}
 
 		result.PagesScanned++
@@ -62,7 +64,7 @@ func (w *Worker) Run(ctx context.Context, result *VacuumResult) error {
 }
 
 // processPage scans a single page and removes dead tuples.
-func (w *Worker) processPage(ctx context.Context, pageID uint32, oldestActive txn.TxID) (compacted bool, tuplesRemoved int64, bytesReclaimed int64, err error) {
+func (w *Worker) processPage(ctx context.Context, pageID uint32, horizon txn.TxID) (compacted bool, tuplesRemoved int64, bytesReclaimed int64, err error) {
 	// Respect cancellation early
 	select {
 	case <-ctx.Done():
@@ -113,7 +115,7 @@ func (w *Worker) processPage(ctx context.Context, pageID uint32, oldestActive tx
 		}
 
 		// Check if tuple is dead (safe to remove)
-		if w.isTupleDead(header, oldestActive) {
+		if w.isTupleDead(header, horizon) {
 			deadSlots = append(deadSlots, slot)
 			bytesReclaimed += int64(length)
 		}
@@ -134,20 +136,20 @@ func (w *Worker) processPage(ctx context.Context, pageID uint32, oldestActive tx
 }
 
 // isTupleDead checks if a tuple is safe to remove (no active transaction can see it).
-func (w *Worker) isTupleDead(header *txn.MVCCHeader, oldestActive txn.TxID) bool {
+func (w *Worker) isTupleDead(header *txn.MVCCHeader, horizon txn.TxID) bool {
 	xmin := header.XMin
 	xmax := header.XMax
-
-	// If not deleted, not dead
-	if xmax == txn.InvalidTxID {
-		return false
-	}
 
 	// Check if the inserting transaction aborted
 	xminState := w.txnMgr.GetState(xmin)
 	if xminState == txn.TxAborted {
 		// Tuple was inserted by aborted transaction - dead
 		return true
+	}
+
+	// If not deleted, not dead
+	if xmax == txn.InvalidTxID {
+		return false
 	}
 
 	// If xmin is still in progress, tuple might not be committed yet
@@ -168,18 +170,8 @@ func (w *Worker) isTupleDead(header *txn.MVCCHeader, oldestActive txn.TxID) bool
 		return false
 	}
 
-	// Deleting transaction committed - check if any active transaction could still see it
-	// A tuple is safe to remove if:
-	// 1. The deleting transaction committed
-	// 2. No active transaction could still see the tuple (xmax < oldestActive)
-	if oldestActive == txn.InvalidTxID {
-		// No active transactions - safe to remove
-		return true
-	}
-
-	// If the deleting transaction is older than all active transactions,
-	// no one can see the tuple anymore
-	return xmax < oldestActive
+	// Deleting transaction committed - dead once no snapshot excludes it.
+	return xmax < horizon
 }
 
 // getSlot reads slot entry from page buffer.

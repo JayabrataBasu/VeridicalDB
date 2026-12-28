@@ -3,12 +3,14 @@ package exec
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/fts"
@@ -127,9 +129,11 @@ type MVCCExecutor struct {
 	procCat    *catalog.ProcedureCatalog
 	session    *Session
 	ftsMgr     *fts.Manager
+	userCat    *auth.UserCatalog   // whose privileges follow renamed and dropped tables
 	statsMan   *stats.StatsManager // Table/column statistics for cost-based optimization
 	// Views defined in this executor (CREATE VIEW)
-	views   map[string]*ViewDef
+	views   map[string]*ViewDef            // those of the current database
+	viewsIn map[string]map[string]*ViewDef // by database
 	viewsMu sync.RWMutex
 	// CTE data for the current query
 	cteData map[string]*Result
@@ -142,6 +146,23 @@ func NewMVCCExecutor(mtm *catalog.MVCCTableManager) *MVCCExecutor {
 		mtm:     mtm,
 		views:   make(map[string]*ViewDef),
 		cteData: make(map[string]*Result),
+	}
+}
+
+// useDatabase makes the executor resolve names in another database.
+func (e *MVCCExecutor) useDatabase(name string) {
+	e.viewsMu.Lock()
+	defer e.viewsMu.Unlock()
+	if e.viewsIn == nil {
+		e.viewsIn = make(map[string]map[string]*ViewDef)
+	}
+	e.viewsIn[e.mtm.Catalog().Database()] = e.views
+	if e.views = e.viewsIn[name]; e.views == nil {
+		e.views = make(map[string]*ViewDef)
+	}
+	e.mtm = e.mtm.ForDatabase(name)
+	if e.procCat != nil {
+		e.procCat = e.procCat.ForDatabase(name)
 	}
 }
 
@@ -226,7 +247,7 @@ func (e *MVCCExecutor) Execute(stmt ast.Statement, tx *txn.Transaction) (*Result
 	case *ast.AlterTableStmt:
 		return e.executeAlter(s)
 	case *ast.TruncateTableStmt:
-		return e.executeTruncate(s)
+		return e.executeTruncate(s, tx)
 	case *ast.ShowStmt:
 		return e.executeShow(s)
 	case *ast.ExplainStmt:
@@ -239,6 +260,8 @@ func (e *MVCCExecutor) Execute(stmt ast.Statement, tx *txn.Transaction) (*Result
 		return e.executeDropFTSIndex(s)
 	case *ast.AnalyzeStmt:
 		return e.executeAnalyze(s, tx)
+	case *ast.VacuumStmt:
+		return e.executeVacuum(s)
 	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt:
 		// These are handled by the session, not the executor
 		return nil, fmt.Errorf("transaction statements should be handled by session")
@@ -250,32 +273,11 @@ func (e *MVCCExecutor) Execute(stmt ast.Statement, tx *txn.Transaction) (*Result
 func (e *MVCCExecutor) executeCreate(stmt *ast.CreateTableStmt) (*Result, error) {
 	cols := make([]catalog.Column, len(stmt.Columns))
 	for i, def := range stmt.Columns {
-		col := catalog.Column{
-			ID:            i,
-			Name:          def.Name,
-			Type:          def.Type,
-			Length:        def.Length,
-			Unique:        def.Unique,
-			NotNull:       def.NotNull,
-			PrimaryKey:    def.PrimaryKey,
-			HasDefault:    def.HasDefault,
-			AutoIncrement: def.AutoIncrement,
+		col, err := e.columnFromDef(def)
+		if err != nil {
+			return nil, err
 		}
-
-		// If there's a default value, evaluate it and store it
-		if def.HasDefault && def.Default != nil {
-			defaultVal, err := e.evalExpr(def.Default, nil, nil, nil)
-			if err != nil {
-				return nil, fmt.Errorf("invalid default value for column %s: %w", def.Name, err)
-			}
-			col.DefaultValue = &defaultVal
-		}
-
-		// If there's a CHECK constraint, serialize it to string for storage
-		if def.Check != nil {
-			col.CheckExpr = exprToString(def.Check)
-		}
-
+		col.ID = i
 		cols[i] = col
 	}
 
@@ -354,27 +356,19 @@ func (e *MVCCExecutor) executeCreate(stmt *ast.CreateTableStmt) (*Result, error)
 	}, nil
 }
 
-func (e *MVCCExecutor) executeDrop(stmt *ast.DropTableStmt) (*Result, error) {
-	if err := e.mtm.DropTable(stmt.TableName); err != nil {
-		return nil, err
-	}
-	return &Result{
-		Message: fmt.Sprintf("Table '%s' dropped.", stmt.TableName),
-	}, nil
-}
-
 func (e *MVCCExecutor) executeCreateFTSIndex(stmt *ast.CreateFTSIndexStmt) (*Result, error) {
 	if e.ftsMgr == nil {
 		return nil, fmt.Errorf("full-text search not enabled")
 	}
 
 	// Check if table exists
-	_, err := e.mtm.Catalog().GetTable(stmt.TableName)
+	meta, err := e.mtm.Catalog().GetTable(stmt.TableName)
 	if err != nil {
 		return nil, err
 	}
 
-	err = e.ftsMgr.CreateIndex(stmt.IndexName, stmt.TableName, stmt.Columns)
+	indexName := catalog.Qualify(meta.Database, stmt.IndexName)
+	err = e.ftsMgr.CreateIndex(indexName, meta.QualifiedName(), stmt.Columns)
 	if err != nil {
 		if stmt.IfNotExists && strings.Contains(err.Error(), "already exists") {
 			return &Result{Message: fmt.Sprintf("FTS index %s already exists (ignored)", stmt.IndexName)}, nil
@@ -386,12 +380,11 @@ func (e *MVCCExecutor) executeCreateFTSIndex(stmt *ast.CreateFTSIndexStmt) (*Res
 	tx := e.mtm.TxnManager().Begin()
 	defer func() { _ = e.mtm.TxnManager().Abort(tx.ID) }()
 
-	idx, _ := e.ftsMgr.GetIndex(stmt.IndexName)
+	idx, _ := e.ftsMgr.GetIndex(indexName)
 	count := 0
 	err = e.mtm.Scan(stmt.TableName, tx, func(row *catalog.MVCCRow) (bool, error) {
 		// Combine all indexed columns into one text blob
 		var sb strings.Builder
-		meta, _ := e.mtm.Catalog().GetTable(stmt.TableName)
 		for _, colName := range stmt.Columns {
 			for i, col := range meta.Schema.Columns {
 				if col.Name == colName {
@@ -414,12 +407,21 @@ func (e *MVCCExecutor) executeCreateFTSIndex(stmt *ast.CreateFTSIndexStmt) (*Res
 	return &Result{Message: fmt.Sprintf("Full-text index %s created on %s (%d rows indexed)", stmt.IndexName, stmt.TableName, count)}, nil
 }
 
+// ftsIndexName resolves a full-text index name in the current database.
+func (e *MVCCExecutor) ftsIndexName(name string) string {
+	qualified := catalog.Qualify(e.mtm.Catalog().Database(), name)
+	if _, err := e.ftsMgr.GetIndex(qualified); err != nil {
+		return name
+	}
+	return qualified
+}
+
 func (e *MVCCExecutor) executeDropFTSIndex(stmt *ast.DropFTSIndexStmt) (*Result, error) {
 	if e.ftsMgr == nil {
 		return nil, fmt.Errorf("full-text search not enabled")
 	}
 
-	err := e.ftsMgr.DropIndex(stmt.IndexName)
+	err := e.ftsMgr.DropIndex(e.ftsIndexName(stmt.IndexName))
 	if err != nil {
 		if stmt.IfExists && strings.Contains(err.Error(), "not found") {
 			return &Result{Message: fmt.Sprintf("FTS index %s does not exist (ignored)", stmt.IndexName)}, nil
@@ -450,9 +452,13 @@ func (e *MVCCExecutor) executeInsert(stmt *ast.InsertStmt, tx *txn.Transaction) 
 		// Build values array
 		values := make([]catalog.Value, len(meta.Columns))
 
-		// Initialize all values to NULL
-		for i := range values {
-			values[i] = catalog.Null(meta.Columns[i].Type)
+		// Columns not given a value get their DEFAULT, or NULL. An explicit
+		// NULL is a value.
+		for i, col := range meta.Schema.Columns {
+			values[i] = catalog.Null(col.Type)
+			if col.HasDefault && col.DefaultValue != nil {
+				values[i] = *col.DefaultValue
+			}
 		}
 
 		// If column list specified, map values to columns
@@ -483,13 +489,6 @@ func (e *MVCCExecutor) executeInsert(stmt *ast.InsertStmt, tx *txn.Transaction) 
 					return fmt.Errorf("row %d, column %s: %w", rowIdx+1, meta.Columns[i].Name, err)
 				}
 				values[i] = coerced
-			}
-		}
-
-		// Apply column DEFAULTs to anything still NULL (P2.6).
-		for i, col := range meta.Schema.Columns {
-			if i < len(values) && values[i].IsNull && col.HasDefault && col.DefaultValue != nil {
-				values[i] = *col.DefaultValue
 			}
 		}
 
@@ -531,11 +530,6 @@ func (e *MVCCExecutor) executeInsert(stmt *ast.InsertStmt, tx *txn.Transaction) 
 			}
 		}
 
-		// UNIQUE constraints not covered by the conflict check above, plus
-		// foreign keys.
-		if err := e.checkUniqueness(targetTable, meta.Schema, values, storage.RID{}, tx); err != nil {
-			return fmt.Errorf("row %d: %w", rowIdx+1, err)
-		}
 		if err := e.checkForeignKeys(meta, values, tx); err != nil {
 			return fmt.Errorf("row %d: %w", rowIdx+1, err)
 		}
@@ -545,15 +539,8 @@ func (e *MVCCExecutor) executeInsert(stmt *ast.InsertStmt, tx *txn.Transaction) 
 			return fmt.Errorf("row %d: BEFORE INSERT trigger failed: %w", rowIdx+1, err)
 		}
 
-		// Insert with MVCC
-		rid, err := e.mtm.Insert(targetTable, values, tx)
-		if err != nil {
+		if err := e.storeRow(meta, values, storage.RID{}, tx); err != nil {
 			return fmt.Errorf("row %d: %w", rowIdx+1, err)
-		}
-
-		// Update indexes for the new row
-		if err := e.updateIndexesOnInsert(targetTable, rid, values, meta.Schema); err != nil {
-			return fmt.Errorf("row %d: index update failed: %w", rowIdx+1, err)
 		}
 
 		// Fire AFTER INSERT triggers
@@ -619,6 +606,13 @@ func (e *MVCCExecutor) executeSelect(stmt *ast.SelectStmt, tx *txn.Transaction) 
 		return nil, fmt.Errorf("SELECT requires an active transaction")
 	}
 
+	// A SELECT with no FROM clause at all (SELECT 1;, SELECT NOW();, a
+	// recursive-CTE anchor with no seed table) has no rows to scan — see
+	// AUDIT_2026-10.md finding Q6.
+	if stmt.TableName == "" && len(stmt.Joins) == 0 {
+		return e.executeSelectNoFrom(stmt, tx)
+	}
+
 	// information_schema.* virtual tables are answered from catalog metadata.
 	if isInformationSchemaTable(stmt.TableName) && len(stmt.Joins) == 0 {
 		return e.executeSelectInformationSchema(stmt, tx)
@@ -634,7 +628,7 @@ func (e *MVCCExecutor) executeSelect(stmt *ast.SelectStmt, tx *txn.Transaction) 
 	cteResult, isCTE := e.cteData[stmt.TableName]
 	e.cteMu.RUnlock()
 	if isCTE {
-		return e.executeSelectFromCTE(stmt, cteResult)
+		return e.executeSelectFromCTE(stmt, cteResult, tx)
 	}
 
 	// If the FROM refers to a view instead of a table, expand it early.
@@ -665,18 +659,20 @@ func (e *MVCCExecutor) executeSelect(stmt *ast.SelectStmt, tx *txn.Transaction) 
 	}
 
 	if hasWindowFunctions {
-		return e.executeSelectWithWindowFunctions(stmt, tx)
+		meta, err := e.mtm.Catalog().GetTable(stmt.TableName)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := e.materializeRows(stmt.TableName, tx)
+		if err != nil {
+			return nil, err
+		}
+		src := newSource(stmt.TableName, stmt.TableAlias, meta.Schema, rows)
+		return e.selectFrom(stmt, src.schema, src.rows, tx)
 	}
 
 	// Check for aggregates or GROUP BY
-	hasAggregates := false
-	for _, sc := range stmt.Columns {
-		if sc.Aggregate != nil {
-			hasAggregates = true
-			break
-		}
-	}
-	if hasAggregates || len(stmt.GroupBy) > 0 || len(stmt.GroupingSets) > 0 {
+	if isGrouped(stmt) {
 		return e.executeSelectWithAggregatesMVCC(stmt, tx)
 	}
 
@@ -694,6 +690,53 @@ func (e *MVCCExecutor) executeSelect(stmt *ast.SelectStmt, tx *txn.Transaction) 
 	}
 
 	return e.executeSelectTableScan(stmt, tx)
+}
+
+// executeSelectNoFrom handles a SELECT with no FROM clause at all:
+// SELECT 1;, SELECT 1+1;, SELECT NOW();, or a recursive-CTE anchor with no
+// seed table. There is no row to scan, so it synthesizes exactly one
+// virtual row and evaluates each column's expression against it. WHERE/
+// GROUP BY/GroupingSets/aggregates have no meaningful target with no
+// table and are rejected with a clear error rather than silently
+// misbehaving. See AUDIT_2026-10.md finding Q6.
+func (e *MVCCExecutor) executeSelectNoFrom(stmt *ast.SelectStmt, tx *txn.Transaction) (*Result, error) {
+	if stmt.Where != nil {
+		return nil, fmt.Errorf("WHERE is not supported in a SELECT with no FROM clause")
+	}
+	if len(stmt.GroupBy) > 0 || len(stmt.GroupingSets) > 0 {
+		return nil, fmt.Errorf("GROUP BY is not supported in a SELECT with no FROM clause")
+	}
+
+	emptySchema := &catalog.Schema{}
+	var emptyRow []catalog.Value
+
+	outCols := make([]string, len(stmt.Columns))
+	row := make([]catalog.Value, len(stmt.Columns))
+	for i, col := range stmt.Columns {
+		switch {
+		case col.Star:
+			return nil, fmt.Errorf("SELECT * requires a FROM clause")
+		case col.Aggregate != nil:
+			return nil, fmt.Errorf("aggregate functions require a FROM clause")
+		case col.Expression != nil:
+			val, err := e.evalExpr(col.Expression, emptySchema, emptyRow, tx)
+			if err != nil {
+				return nil, err
+			}
+			row[i] = val
+			if col.Alias != "" {
+				outCols[i] = col.Alias
+			} else {
+				outCols[i] = "?column?"
+			}
+		case col.Name != "":
+			return nil, fmt.Errorf("column reference %q requires a FROM clause", col.Name)
+		default:
+			return nil, fmt.Errorf("invalid select column with no FROM clause")
+		}
+	}
+
+	return &Result{Columns: outCols, Rows: [][]catalog.Value{row}}, nil
 }
 
 func (e *MVCCExecutor) executeSelectTableScan(stmt *ast.SelectStmt, tx *txn.Transaction) (*Result, error) {
@@ -874,7 +917,7 @@ func (e *MVCCExecutor) executeSelectTableScan(stmt *ast.SelectStmt, tx *txn.Tran
 			uniqueRows := make(map[string]bool)
 			var distinctRows [][]catalog.Value
 			for _, row := range rows {
-				key := groupKeyString(row)
+				key := rowKey(row)
 				if !uniqueRows[key] {
 					uniqueRows[key] = true
 					distinctRows = append(distinctRows, row)
@@ -938,7 +981,7 @@ func (e *MVCCExecutor) executeSelectWithPlan(stmt *ast.SelectStmt, tx *txn.Trans
 }
 
 func (e *MVCCExecutor) planSelectExecution(stmt *ast.SelectStmt) *planner.ExecutionPlan {
-	if stmt == nil || !canUseIndexExecutionFastPathMVCC(stmt) || e.mtm == nil {
+	if stmt == nil || stmt.TableName == "" || !canUseIndexExecutionFastPathMVCC(stmt) || e.mtm == nil {
 		return nil
 	}
 	if e.statsMan == nil {
@@ -998,474 +1041,37 @@ func isUniqueEqualityFilterMVCC(where ast.Expression, schema *catalog.Schema) bo
 	return column.PrimaryKey || column.Unique
 }
 
-// executeSelectWithAggregatesMVCC handles simple aggregate queries (no GROUP BY or global aggregates)
+// executeSelectWithAggregatesMVCC handles GROUP BY and aggregate functions over
+// a table. Rows are added to their groups as they are read, not kept.
 func (e *MVCCExecutor) executeSelectWithAggregatesMVCC(stmt *ast.SelectStmt, tx *txn.Transaction) (*Result, error) {
-	if tx == nil {
-		return nil, fmt.Errorf("SELECT with aggregates requires an active transaction")
-	}
-
-	cat := e.mtm.Catalog()
-	meta, err := cat.GetTable(stmt.TableName)
+	meta, err := e.mtm.Catalog().GetTable(stmt.TableName)
 	if err != nil {
 		return nil, err
 	}
-
-	// GROUP BY GROUPING SETS / CUBE / ROLLUP: scan + WHERE here, then hand the
-	// materialised rows to the shared multi-set aggregator.
+	schema := newSource(stmt.TableName, stmt.TableAlias, meta.Schema, nil).schema
 	if len(stmt.GroupingSets) > 0 {
-		var allRows [][]catalog.Value
-		if err := e.mtm.Scan(stmt.TableName, tx, func(row *catalog.MVCCRow) (bool, error) {
-			if stmt.Where != nil {
-				match, err := e.evalCondition(stmt.Where, meta.Schema, row.Values, tx)
-				if err != nil {
-					return false, err
-				}
-				if !match {
-					return true, nil
-				}
-			}
-			rc := make([]catalog.Value, len(row.Values))
-			copy(rc, row.Values)
-			allRows = append(allRows, rc)
-			return true, nil
-		}); err != nil {
-			return nil, err
-		}
-		return computeGroupingSets(allRows, meta.Schema, stmt,
-			func(expr ast.Expression, sch *catalog.Schema, r []catalog.Value) (bool, error) {
-				return e.evalCondition(expr, sch, r, tx)
-			})
-	}
-
-	// If GROUP BY is not present, keep the old global-aggregate behavior
-	if len(stmt.GroupBy) == 0 {
-		// Prepare aggregator states per column
-		type aggState struct {
-			count    int64
-			sum      int64
-			sumFloat float64
-			hasValue bool
-			max      catalog.Value
-			min      catalog.Value
-		}
-
-		states := make([]aggState, len(stmt.Columns))
-
-		// Scan rows and update aggregators
-		err = e.mtm.Scan(stmt.TableName, tx, func(row *catalog.MVCCRow) (bool, error) {
-			// WHERE filter
-			if stmt.Where != nil {
-				match, err := e.evalCondition(stmt.Where, meta.Schema, row.Values, tx)
-				if err != nil {
-					return false, err
-				}
-				if !match {
-					return true, nil
-				}
-			}
-
-			for i, sc := range stmt.Columns {
-				if sc.Aggregate == nil {
-					continue
-				}
-				agg := sc.Aggregate
-				switch agg.Function {
-				case "COUNT":
-					if agg.Arg == "*" || agg.Arg == "" {
-						states[i].count++
-						states[i].hasValue = true
-					} else {
-						col, idx := meta.Schema.ColumnByName(agg.Arg)
-						if col == nil {
-							return false, fmt.Errorf("unknown column: %s", agg.Arg)
-						}
-						val := row.Values[idx]
-						if !val.IsNull {
-							states[i].count++
-							states[i].hasValue = true
-						}
-					}
-				case "SUM":
-					col, idx := meta.Schema.ColumnByName(agg.Arg)
-					if col == nil {
-						return false, fmt.Errorf("unknown column: %s", agg.Arg)
-					}
-					val := row.Values[idx]
-					if val.IsNull {
-						continue
-					}
-					switch val.Type {
-					case catalog.TypeInt32:
-						states[i].sum += int64(val.Int32)
-						states[i].hasValue = true
-					case catalog.TypeInt64:
-						states[i].sum += val.Int64
-						states[i].hasValue = true
-					default:
-						// treat as float
-						states[i].sumFloat += val.Float64
-						states[i].hasValue = true
-					}
-				case "MAX":
-					col, idx := meta.Schema.ColumnByName(agg.Arg)
-					if col == nil {
-						return false, fmt.Errorf("unknown column: %s", agg.Arg)
-					}
-					val := row.Values[idx]
-					if val.IsNull {
-						continue
-					}
-					if !states[i].hasValue {
-						states[i].max = val
-						states[i].hasValue = true
-					} else {
-						if compareValuesForSort(val, states[i].max) > 0 {
-							states[i].max = val
-						}
-					}
-				case "MIN":
-					col, idx := meta.Schema.ColumnByName(agg.Arg)
-					if col == nil {
-						return false, fmt.Errorf("unknown column: %s", agg.Arg)
-					}
-					val := row.Values[idx]
-					if val.IsNull {
-						continue
-					}
-					if !states[i].hasValue {
-						states[i].min = val
-						states[i].hasValue = true
-					} else {
-						if compareValuesForSort(val, states[i].min) < 0 {
-							states[i].min = val
-						}
-					}
-				case "AVG":
-					col, idx := meta.Schema.ColumnByName(agg.Arg)
-					if col == nil {
-						return false, fmt.Errorf("unknown column: %s", agg.Arg)
-					}
-					val := row.Values[idx]
-					if val.IsNull {
-						continue
-					}
-					switch val.Type {
-					case catalog.TypeInt32:
-						states[i].sumFloat += float64(val.Int32)
-					case catalog.TypeInt64:
-						states[i].sumFloat += float64(val.Int64)
-					default:
-						states[i].sumFloat += val.Float64
-					}
-					states[i].count++
-					states[i].hasValue = true
-				default:
-					return false, fmt.Errorf("unsupported aggregate: %s", agg.Function)
-				}
-			}
-
-			return true, nil
-		})
+		rows, err := e.materializeRows(stmt.TableName, tx)
 		if err != nil {
 			return nil, err
 		}
-
-		// Build result row (single row for global aggregates)
-		outCols := make([]string, len(stmt.Columns))
-		row := make([]catalog.Value, len(stmt.Columns))
-		for i, sc := range stmt.Columns {
-			if sc.Aggregate == nil {
-				// Non-aggregate without GROUP BY: undefined, return NULL
-				outCols[i] = sc.Alias
-				row[i] = catalog.Null(catalog.TypeUnknown)
-				continue
-			}
-			agg := sc.Aggregate
-			outCols[i] = sc.Alias
-			st := states[i]
-			switch agg.Function {
-			case "COUNT":
-				row[i] = catalog.NewInt64(st.count)
-			case "SUM":
-				if st.hasValue {
-					row[i] = catalog.NewInt64(st.sum)
-				} else {
-					row[i] = catalog.Null(catalog.TypeInt64)
-				}
-			case "MAX":
-				if st.hasValue {
-					row[i] = st.max
-				} else {
-					row[i] = catalog.Null(catalog.TypeUnknown)
-				}
-			case "MIN":
-				if st.hasValue {
-					row[i] = st.min
-				} else {
-					row[i] = catalog.Null(catalog.TypeUnknown)
-				}
-			case "AVG":
-				if st.count == 0 {
-					row[i] = catalog.Null(catalog.TypeFloat64)
-				} else {
-					row[i] = catalog.NewFloat64(st.sumFloat / float64(st.count))
-				}
-			default:
-				row[i] = catalog.Null(catalog.TypeUnknown)
-			}
-		}
-
-		return &Result{Columns: outCols, Rows: [][]catalog.Value{row}}, nil
+		return e.selectFrom(stmt, schema, rows, tx)
 	}
-
-	// GROUP BY handling
-	// Resolve GROUP BY column indices
-	groupByIndices := make([]int, len(stmt.GroupBy))
-	for i, colName := range stmt.GroupBy {
-		_, idx := meta.Schema.ColumnByName(colName)
-		if idx < 0 {
-			return nil, fmt.Errorf("unknown column in GROUP BY: %s", colName)
-		}
-		groupByIndices[i] = idx
+	g, err := newGrouping(stmt, schema)
+	if err != nil {
+		return nil, err
 	}
-
-	// Validate that non-aggregate columns appear in GROUP BY
-	type columnInfo struct {
-		isAggregate bool
-		aggregate   *ast.AggregateFunc
-		colName     string
-		colIdx      int // schema column index for regular columns
-	}
-	columnInfos := make([]columnInfo, len(stmt.Columns))
-	outputCols := make([]string, len(stmt.Columns))
-	for i, col := range stmt.Columns {
-		if col.Aggregate != nil {
-			agg := col.Aggregate
-			columnInfos[i].isAggregate = true
-			columnInfos[i].aggregate = agg
-			if col.Alias != "" {
-				outputCols[i] = col.Alias
-			} else {
-				outputCols[i] = fmt.Sprintf("%s(%s)", agg.Function, agg.Arg)
-			}
-
-			if agg.Arg != "*" {
-				_, idx := meta.Schema.ColumnByName(agg.Arg)
-				if idx < 0 {
-					return nil, fmt.Errorf("unknown column: %s", agg.Arg)
-				}
-			}
-		} else if col.Name != "" {
-			columnInfos[i].colName = col.Name
-			if col.Alias != "" {
-				outputCols[i] = col.Alias
-			} else {
-				outputCols[i] = col.Name
-			}
-
-			// Verify column is in GROUP BY
-			found := false
-			for j, gbCol := range stmt.GroupBy {
-				if gbCol == col.Name {
-					found = true
-					columnInfos[i].colIdx = groupByIndices[j]
-					break
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("column %s must appear in GROUP BY clause or be used in an aggregate function", col.Name)
-			}
-		}
-	}
-
-	// Use a map with string key for grouping
-	groups := make(map[string]*groupState)
-	var groupOrder []string
-
-	// Scan rows
 	err = e.mtm.Scan(stmt.TableName, tx, func(row *catalog.MVCCRow) (bool, error) {
-		// Apply WHERE filter
 		if stmt.Where != nil {
-			match, err := e.evalCondition(stmt.Where, meta.Schema, row.Values, tx)
-			if err != nil {
-				return false, err
-			}
-			if !match {
-				return true, nil
+			if match, err := e.evalCondition(stmt.Where, schema, row.Values, tx); err != nil || !match {
+				return true, err
 			}
 		}
-
-		// Build group key
-		var groupKey []catalog.Value
-		var keyStr string
-		if len(groupByIndices) > 0 {
-			groupKey = make([]catalog.Value, len(groupByIndices))
-			for i, idx := range groupByIndices {
-				groupKey[i] = row.Values[idx]
-			}
-			keyStr = groupKeyString(groupKey)
-		} else {
-			keyStr = ""
-		}
-
-		// Get or create group
-		grp, exists := groups[keyStr]
-		if !exists {
-			grp = &groupState{groupKey: groupKey, aggregators: make([]aggregatorState, len(stmt.Columns))}
-			groups[keyStr] = grp
-			groupOrder = append(groupOrder, keyStr)
-		}
-
-		// Update aggregators
-		for i, colInfo := range columnInfos {
-			if !colInfo.isAggregate {
-				continue
-			}
-			agg := colInfo.aggregate
-			aggState := &grp.aggregators[i]
-
-			switch agg.Function {
-			case "COUNT":
-				if agg.Arg == "*" {
-					aggState.count++
-				} else {
-					_, idx := meta.Schema.ColumnByName(agg.Arg)
-					if idx >= 0 && !row.Values[idx].IsNull {
-						aggState.count++
-					}
-				}
-			case "SUM":
-				_, idx := meta.Schema.ColumnByName(agg.Arg)
-				if idx >= 0 {
-					val := row.Values[idx]
-					if !val.IsNull {
-						aggState.hasValue = true
-						switch val.Type {
-						case catalog.TypeInt32:
-							aggState.sum += int64(val.Int32)
-						case catalog.TypeInt64:
-							aggState.sum += val.Int64
-						default:
-							// ignore floats for now
-						}
-					}
-				}
-			case "AVG":
-				_, idx := meta.Schema.ColumnByName(agg.Arg)
-				if idx >= 0 {
-					val := row.Values[idx]
-					if !val.IsNull {
-						aggState.count++
-						aggState.hasValue = true
-						switch val.Type {
-						case catalog.TypeInt32:
-							aggState.sumFloat += float64(val.Int32)
-						case catalog.TypeInt64:
-							aggState.sumFloat += float64(val.Int64)
-						default:
-							aggState.sumFloat += val.Float64
-						}
-					}
-				}
-			case "MIN":
-				_, idx := meta.Schema.ColumnByName(agg.Arg)
-				if idx >= 0 {
-					val := row.Values[idx]
-					if !val.IsNull {
-						if !aggState.hasValue {
-							aggState.min = val
-							aggState.hasValue = true
-						} else if compareValuesForSort(val, aggState.min) < 0 {
-							aggState.min = val
-						}
-					}
-				}
-			case "MAX":
-				_, idx := meta.Schema.ColumnByName(agg.Arg)
-				if idx >= 0 {
-					val := row.Values[idx]
-					if !val.IsNull {
-						if !aggState.hasValue {
-							aggState.max = val
-							aggState.hasValue = true
-						} else if compareValuesForSort(val, aggState.max) > 0 {
-							aggState.max = val
-						}
-					}
-				}
-			}
-		}
-
-		return true, nil
+		return true, g.add(row.Values)
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	// Build result rows from groups
-	var resultRows [][]catalog.Value
-	for _, keyStr := range groupOrder {
-		grp := groups[keyStr]
-
-		// Apply HAVING filter if present
-		if stmt.Having != nil {
-			match, err := e.evalHavingConditionMVCC(stmt.Having, grp, stmt.Columns, meta.Schema)
-			if err != nil {
-				return nil, err
-			}
-			if !match {
-				continue
-			}
-		}
-
-		// Build result row
-		resultRow := make([]catalog.Value, len(stmt.Columns))
-		for i, colInfo := range columnInfos {
-			if colInfo.isAggregate {
-				aggState := grp.aggregators[i]
-				switch colInfo.aggregate.Function {
-				case "COUNT":
-					resultRow[i] = catalog.NewInt64(aggState.count)
-				case "SUM":
-					if !aggState.hasValue {
-						resultRow[i] = catalog.Null(catalog.TypeInt64)
-					} else {
-						resultRow[i] = catalog.NewInt64(aggState.sum)
-					}
-				case "AVG":
-					if !aggState.hasValue || aggState.count == 0 {
-						resultRow[i] = catalog.Null(catalog.TypeInt64)
-					} else {
-						avg := aggState.sumFloat / float64(aggState.count)
-						resultRow[i] = catalog.NewInt64(int64(avg))
-					}
-				case "MIN":
-					if !aggState.hasValue {
-						resultRow[i] = catalog.Null(catalog.TypeUnknown)
-					} else {
-						resultRow[i] = aggState.min
-					}
-				case "MAX":
-					if !aggState.hasValue {
-						resultRow[i] = catalog.Null(catalog.TypeUnknown)
-					} else {
-						resultRow[i] = aggState.max
-					}
-				}
-			} else {
-				// Regular column from GROUP BY
-				for j, gbCol := range stmt.GroupBy {
-					if gbCol == colInfo.colName {
-						resultRow[i] = grp.groupKey[j]
-						break
-					}
-				}
-			}
-		}
-		resultRows = append(resultRows, resultRow)
-	}
-
-	return &Result{Columns: outputCols, Rows: resultRows}, nil
+	return e.finishGroups(g, tx)
 }
 
 func (e *MVCCExecutor) executeUpdate(stmt *ast.UpdateStmt, tx *txn.Transaction) (*Result, error) {
@@ -1836,11 +1442,9 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 
 	case *ast.UnaryExpr:
 		if ex.Op == token.TOKEN_NOT {
-			result, err := e.evalCondition(ex.Expr, schema, row, tx)
-			if err != nil {
-				return false, err
-			}
-			return !result, nil
+			return evalNot(ex.Expr, func(expr ast.Expression) (bool, error) {
+				return e.evalCondition(expr, schema, row, tx)
+			})
 		}
 		return false, fmt.Errorf("unsupported unary operator: %v", ex.Op)
 
@@ -1854,7 +1458,7 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 			return false, nil // NULL IN (...) is always false
 		}
 
-		found := false
+		found, null := false, false
 
 		// Check if this is a subquery IN
 		if ex.Subquery != nil {
@@ -1877,6 +1481,7 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 				if len(r) == 0 {
 					continue
 				}
+				null = null || r[0].IsNull
 				eq, err := compareValuesMVCC(leftVal, r[0], token.TOKEN_EQ)
 				if err != nil {
 					return false, err
@@ -1887,7 +1492,7 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 				}
 			}
 			if ex.Not {
-				return !found, nil
+				return !found && !null, nil // a NULL might be equal
 			}
 			return found, nil
 		}
@@ -1899,7 +1504,8 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 				return false, err
 			}
 			if rightVal.IsNull {
-				continue // Skip NULL values in the list
+				null = true
+				continue
 			}
 			eq, err := compareValuesMVCC(leftVal, rightVal, token.TOKEN_EQ)
 			if err != nil {
@@ -1912,12 +1518,18 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 		}
 
 		if ex.Not {
-			return !found, nil
+			return !found && !null, nil // a NULL might be equal
 		}
 		return found, nil
 
 	case *ast.BetweenExpr:
-		// Evaluate BETWEEN expression
+		if ex.Not {
+			return e.evalCondition(&ast.BinaryExpr{
+				Left:  &ast.BinaryExpr{Left: ex.Expr, Op: token.TOKEN_LT, Right: ex.Low},
+				Op:    token.TOKEN_OR,
+				Right: &ast.BinaryExpr{Left: ex.Expr, Op: token.TOKEN_GT, Right: ex.High},
+			}, schema, row, tx)
+		}
 		val, err := e.evalExpr(ex.Expr, schema, row, tx)
 		if err != nil {
 			return false, err
@@ -1945,11 +1557,7 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 			return false, err
 		}
 
-		result := geLow && leHigh
-		if ex.Not {
-			return !result, nil
-		}
-		return result, nil
+		return geLow && leHigh, nil
 
 	case *ast.LikeExpr:
 		// Evaluate LIKE expression
@@ -2045,128 +1653,18 @@ func (e *MVCCExecutor) evalCondition(expr ast.Expression, schema *catalog.Schema
 		return false, fmt.Errorf("FTS match expression did not return boolean")
 
 	default:
-		return false, fmt.Errorf("unsupported condition type: %T", expr)
+		v, err := e.evalExpr(expr, schema, row, tx)
+		if err != nil {
+			return false, err
+		}
+		if v.IsNull {
+			return false, nil
+		}
+		if v.Type != catalog.TypeBool {
+			return false, fmt.Errorf("expected a condition, got a value of type %s", v.Type)
+		}
+		return v.Bool, nil
 	}
-}
-
-// evalHavingConditionMVCC evaluates a HAVING condition against group aggregates for MVCC executor.
-func (e *MVCCExecutor) evalHavingConditionMVCC(expr ast.Expression, grp *groupState, columns []ast.SelectColumn, schema *catalog.Schema) (bool, error) {
-	switch ex := expr.(type) {
-	case *ast.BinaryExpr:
-		switch ex.Op {
-		case token.TOKEN_AND:
-			left, err := e.evalHavingConditionMVCC(ex.Left, grp, columns, schema)
-			if err != nil {
-				return false, err
-			}
-			if !left {
-				return false, nil
-			}
-			return e.evalHavingConditionMVCC(ex.Right, grp, columns, schema)
-
-		case token.TOKEN_OR:
-			left, err := e.evalHavingConditionMVCC(ex.Left, grp, columns, schema)
-			if err != nil {
-				return false, err
-			}
-			if left {
-				return true, nil
-			}
-			return e.evalHavingConditionMVCC(ex.Right, grp, columns, schema)
-
-		case token.TOKEN_EQ, token.TOKEN_NE, token.TOKEN_LT, token.TOKEN_LE, token.TOKEN_GT, token.TOKEN_GE:
-			left, err := e.evalHavingExprMVCC(ex.Left, grp, columns, schema)
-			if err != nil {
-				return false, err
-			}
-			right, err := e.evalHavingExprMVCC(ex.Right, grp, columns, schema)
-			if err != nil {
-				return false, err
-			}
-			return compareValuesMVCC(left, right, ex.Op)
-		}
-
-	case *ast.LiteralExpr:
-		if ex.Value.Type == catalog.TypeBool {
-			return ex.Value.Bool, nil
-		}
-	}
-
-	return false, fmt.Errorf("cannot evaluate HAVING expression: %T", expr)
-}
-
-// evalHavingExprMVCC evaluates an expression in HAVING context (can reference aggregates).
-func (e *MVCCExecutor) evalHavingExprMVCC(expr ast.Expression, grp *groupState, columns []ast.SelectColumn, _ *catalog.Schema) (catalog.Value, error) {
-	switch ex := expr.(type) {
-	case *ast.LiteralExpr:
-		return ex.Value, nil
-
-	case *ast.ColumnRef:
-		// Look in SELECT columns for non-aggregate columns
-		for i, col := range columns {
-			if col.Name == ex.Name && col.Aggregate == nil {
-				if i < len(grp.groupKey) {
-					return grp.groupKey[i], nil
-				}
-			}
-		}
-		return catalog.Value{}, fmt.Errorf("column %s not found in GROUP BY", ex.Name)
-
-	case *ast.FunctionExpr:
-		funcName := strings.ToUpper(ex.Name)
-
-		// Try to extract simple first argument name (ColumnRef)
-		var argName string
-		if len(ex.Args) > 0 {
-			if cref, ok := ex.Args[0].(*ast.ColumnRef); ok {
-				argName = cref.Name
-			}
-		}
-
-		// Find matching aggregate in SELECT columns (match function and optionally argument)
-		for i, col := range columns {
-			if col.Aggregate == nil {
-				continue
-			}
-			if strings.ToUpper(col.Aggregate.Function) != funcName {
-				continue
-			}
-			if argName != "" && col.Aggregate.Arg != argName {
-				continue
-			}
-			if i < len(grp.aggregators) {
-				aggState := grp.aggregators[i]
-				switch funcName {
-				case "COUNT":
-					return catalog.NewInt64(aggState.count), nil
-				case "SUM":
-					if !aggState.hasValue {
-						return catalog.Null(catalog.TypeInt64), nil
-					}
-					return catalog.NewInt64(aggState.sum), nil
-				case "AVG":
-					if aggState.count == 0 {
-						return catalog.Null(catalog.TypeInt64), nil
-					}
-					avg := int64(aggState.sumFloat / float64(aggState.count))
-					return catalog.NewInt64(avg), nil
-				case "MIN":
-					if !aggState.hasValue {
-						return catalog.Null(catalog.TypeUnknown), nil
-					}
-					return aggState.min, nil
-				case "MAX":
-					if !aggState.hasValue {
-						return catalog.Null(catalog.TypeUnknown), nil
-					}
-					return aggState.max, nil
-				}
-			}
-		}
-		return catalog.Value{}, fmt.Errorf("aggregate %s not found in SELECT columns", funcName)
-	}
-
-	return catalog.Value{}, fmt.Errorf("unsupported HAVING expression: %T", expr)
 }
 
 // compareValues compares two values with the given operator.
@@ -2178,86 +1676,16 @@ func compareValuesMVCC(left, right catalog.Value, op token.TokenType) (bool, err
 		return false, nil // NULL comparisons are always false
 	}
 
-	// If both are numeric (int/float), compare as floats for cross-type comparisons
-	if lnum, lok := toNumeric(left); lok {
-		if rnum, rok := toNumeric(right); rok {
-			switch op {
-			case token.TOKEN_EQ:
-				return lnum == rnum, nil
-			case token.TOKEN_NE:
-				return lnum != rnum, nil
-			case token.TOKEN_LT:
-				return lnum < rnum, nil
-			case token.TOKEN_LE:
-				return lnum <= rnum, nil
-			case token.TOKEN_GT:
-				return lnum > rnum, nil
-			case token.TOKEN_GE:
-				return lnum >= rnum, nil
-			}
-		}
-	}
-
-	// Type coercion for comparison (fall back)
-	if left.Type != right.Type {
-		// Try to coerce right to left's type
+	_, leftIsNumber := toNumeric(left)
+	_, rightIsNumber := toNumeric(right)
+	if left.Type != right.Type && !(leftIsNumber && rightIsNumber) {
 		coerced, err := coerceValueMVCC(right, left.Type)
 		if err != nil {
 			return false, nil // Incompatible types
 		}
 		right = coerced
 	}
-
-	var cmp int
-	switch left.Type {
-	case catalog.TypeInt32:
-		if left.Int32 < right.Int32 {
-			cmp = -1
-		} else if left.Int32 > right.Int32 {
-			cmp = 1
-		}
-	case catalog.TypeInt64:
-		if left.Int64 < right.Int64 {
-			cmp = -1
-		} else if left.Int64 > right.Int64 {
-			cmp = 1
-		}
-	case catalog.TypeText:
-		cmp = strings.Compare(left.Text, right.Text)
-	case catalog.TypeBool:
-		if left.Bool == right.Bool {
-			cmp = 0
-		} else if !left.Bool {
-			cmp = -1
-		} else {
-			cmp = 1
-		}
-	case catalog.TypeTimestamp:
-		if left.Timestamp.Before(right.Timestamp) {
-			cmp = -1
-		} else if left.Timestamp.After(right.Timestamp) {
-			cmp = 1
-		}
-	default:
-		return false, fmt.Errorf("unsupported type for comparison: %v", left.Type)
-	}
-
-	switch op {
-	case token.TOKEN_EQ:
-		return cmp == 0, nil
-	case token.TOKEN_NE:
-		return cmp != 0, nil
-	case token.TOKEN_LT:
-		return cmp < 0, nil
-	case token.TOKEN_LE:
-		return cmp <= 0, nil
-	case token.TOKEN_GT:
-		return cmp > 0, nil
-	case token.TOKEN_GE:
-		return cmp >= 0, nil
-	default:
-		return false, fmt.Errorf("unsupported comparison operator: %v", op)
-	}
+	return compareWith(left, right, op)
 }
 
 // coerceValueMVCC attempts to convert a value to the target type.
@@ -2303,138 +1731,18 @@ func coerceValueMVCC(v catalog.Value, targetType catalog.DataType) (catalog.Valu
 		return catalog.NewTimestamp(ts), nil
 	}
 
+	if v.Type == catalog.TypeText && targetType == catalog.TypeJSON {
+		return textToJSON(v.Text)
+	}
+
+	if targetType == catalog.TypeFloat64 {
+		if n, ok := toNumeric(v); ok {
+			return catalog.NewFloat64(n), nil
+		}
+	}
+
 	return catalog.Value{}, fmt.Errorf("cannot coerce %v to %v", v.Type, targetType)
 }
-
-// updateIndexesOnInsert updates all indexes on a table after an INSERT.
-func (e *MVCCExecutor) updateIndexesOnInsert(tableName string, rid storage.RID, values []catalog.Value, schema *catalog.Schema) error {
-	if e.indexMgr == nil {
-		return nil // No index manager, nothing to do
-	}
-
-	indexes := e.indexMgr.ListIndexes(tableName)
-	for _, meta := range indexes {
-		// Build key from column values
-		key, err := e.buildIndexKey(meta.Columns, values, schema)
-		if err != nil {
-			return fmt.Errorf("build key for index %s: %w", meta.Name, err)
-		}
-
-		// Insert into index: key -> RID
-		if err := e.indexMgr.Insert(meta.Name, key, rid); err != nil {
-			return fmt.Errorf("insert into index %s: %w", meta.Name, err)
-		}
-	}
-
-	return nil
-}
-
-// updateIndexesOnDelete updates all indexes on a table after a DELETE.
-// Note: For MVCC, we don't actually delete from indexes immediately.
-// The index will contain stale entries that are filtered during query.
-// A proper implementation would need garbage collection.
-func (e *MVCCExecutor) updateIndexesOnDelete(tableName string, _ storage.RID, values []catalog.Value, schema *catalog.Schema) error {
-	if e.indexMgr == nil {
-		return nil
-	}
-
-	indexes := e.indexMgr.ListIndexes(tableName)
-	for _, meta := range indexes {
-		// Build key from column values
-		key, err := e.buildIndexKey(meta.Columns, values, schema)
-		if err != nil {
-			return fmt.Errorf("build key for index %s: %w", meta.Name, err)
-		}
-
-		// Delete from index
-		if err := e.indexMgr.Delete(meta.Name, key); err != nil {
-			return fmt.Errorf("delete from index %s: %w", meta.Name, err)
-		}
-	}
-
-	return nil
-}
-
-// buildIndexKey builds an index key from column values.
-func (e *MVCCExecutor) buildIndexKey(columns []string, values []catalog.Value, schema *catalog.Schema) ([]byte, error) {
-	if len(columns) == 1 {
-		// Single column index
-		col, idx := schema.ColumnByName(columns[0])
-		if col == nil {
-			return nil, fmt.Errorf("unknown column: %s", columns[0])
-		}
-		return encodeIndexValue(values[idx])
-	}
-
-	// Composite index - collect all parts and combine
-	var parts [][]byte
-	for _, colName := range columns {
-		col, idx := schema.ColumnByName(colName)
-		if col == nil {
-			return nil, fmt.Errorf("unknown column: %s", colName)
-		}
-		part, err := encodeIndexValue(values[idx])
-		if err != nil {
-			return nil, err
-		}
-		parts = append(parts, part)
-	}
-	// Call EncodeCompositeKey with variadic expansion
-	return btree.EncodeCompositeKey(parts...), nil
-}
-
-// encodeIndexValue encodes a catalog.Value for use as an index key.
-func encodeIndexValue(v catalog.Value) ([]byte, error) {
-	if v.IsNull {
-		// NULL values get a special encoding (0x00 prefix)
-		return []byte{0x00}, nil
-	}
-
-	switch v.Type {
-	case catalog.TypeInt32:
-		return btree.EncodeIntKey(int64(v.Int32)), nil
-	case catalog.TypeInt64:
-		return btree.EncodeIntKey(v.Int64), nil
-	case catalog.TypeBool:
-		if v.Bool {
-			return []byte{1}, nil
-		}
-		return []byte{0}, nil
-	case catalog.TypeText:
-		// Prefix with 0x01 to distinguish from NULL
-		return append([]byte{0x01}, []byte(v.Text)...), nil
-	default:
-		return nil, fmt.Errorf("unsupported type for index: %v", v.Type)
-	}
-}
-
-// Note: encodeRID and decodeRID are reserved for future use when implementing
-// proper index-based RID encoding/decoding for garbage collection.
-// They are commented out to avoid unused function warnings.
-/*
-// encodeRID encodes a RID as a value for index entries.
-func encodeRID(rid storage.RID) []byte {
-	// Encode as: [Page:4][Slot:2]
-	buf := make([]byte, 6)
-	buf[0] = byte(rid.Page >> 24)
-	buf[1] = byte(rid.Page >> 16)
-	buf[2] = byte(rid.Page >> 8)
-	buf[3] = byte(rid.Page)
-	buf[4] = byte(rid.Slot >> 8)
-	buf[5] = byte(rid.Slot)
-	return buf
-}
-
-// decodeRID decodes a RID from index entry value.
-func decodeRID(tableName string, data []byte) (storage.RID, error) {
-	if len(data) < 6 {
-		return storage.RID{}, fmt.Errorf("invalid RID data: too short")
-	}
-	page := uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
-	slot := uint16(data[4])<<8 | uint16(data[5])
-	return storage.RID{Table: tableName, Page: page, Slot: slot}, nil
-}
-*/
 
 // IndexScanInfo holds information about an index scan that can be used.
 type IndexScanInfo struct {
@@ -2487,12 +1795,12 @@ func (e *MVCCExecutor) findUsableIndex(tableName string, where ast.Expression, s
 
 			if colName != "" && literal != nil {
 				// Look for an index on this column
-				indexes := e.indexMgr.ListIndexes(tableName)
+				indexes := e.indexMgr.ListIndexes(e.qualify(tableName))
 				for _, meta := range indexes {
 					if len(meta.Columns) == 1 && strings.EqualFold(meta.Columns[0], colName) {
 						// Found a matching single-column index
-						key, err := encodeIndexValue(literal.Value)
-						if err == nil {
+						key, ok := planner.IndexKey(schema, colName, literal.Value)
+						if ok {
 							return &IndexScanInfo{
 								IndexName: meta.Name,
 								Key:       key,
@@ -2527,6 +1835,14 @@ func flipComparisonOperator(op token.TokenType) token.TokenType {
 
 // executeIndexScan performs an index scan using the given IndexScanInfo.
 func (e *MVCCExecutor) executeIndexScan(_ string, scanInfo *IndexScanInfo, _ *txn.Transaction) ([]storage.RID, error) {
+	rids, err := e.searchIndex(scanInfo)
+	if err == nil && e.session != nil && e.session.activity != nil {
+		e.session.activity.RecordIndexOp(len(rids) > 0)
+	}
+	return rids, err
+}
+
+func (e *MVCCExecutor) searchIndex(scanInfo *IndexScanInfo) ([]storage.RID, error) {
 	switch scanInfo.Op {
 	case token.TOKEN_EQ:
 		// For equality, use SearchAll to get all matching RIDs (handles non-unique indexes)
@@ -2630,308 +1946,6 @@ func (e *MVCCExecutor) joinInput(name string, tx *txn.Transaction) (*catalog.Tab
 	return nil, nil, fmt.Errorf("table %q does not exist", name)
 }
 
-func (e *MVCCExecutor) executeSelectWithJoins(stmt *ast.SelectStmt, tx *txn.Transaction) (*Result, error) {
-	if len(stmt.Joins) != 1 {
-		return nil, fmt.Errorf("only single JOIN is currently supported")
-	}
-
-	join := stmt.Joins[0]
-	if join.JoinType != "INNER" && join.JoinType != "LEFT" && join.JoinType != "RIGHT" && join.JoinType != "FULL" && join.JoinType != "CROSS" {
-		return nil, fmt.Errorf("unsupported JOIN type: %s", join.JoinType)
-	}
-
-	// Handle LATERAL joins with subquery (left side is always a base table).
-	if join.Lateral && join.Subquery != nil {
-		leftMeta, err := e.mtm.Catalog().GetTable(stmt.TableName)
-		if err != nil {
-			return nil, err
-		}
-		return e.executeSelectWithLateralJoin(stmt, tx, leftMeta, join)
-	}
-
-	leftMeta, leftRows, err := e.joinInput(stmt.TableName, tx)
-	if err != nil {
-		return nil, err
-	}
-	rightMeta, rightRows, err := e.joinInput(join.TableName, tx)
-	if err != nil {
-		return nil, err
-	}
-
-	// Build combined schema
-	combinedSchema := &catalog.Schema{
-		Columns: make([]catalog.Column, 0, len(leftMeta.Schema.Columns)+len(rightMeta.Schema.Columns)),
-	}
-	colTableMap := make(map[string]int)
-
-	for i, col := range leftMeta.Schema.Columns {
-		combinedSchema.Columns = append(combinedSchema.Columns, col)
-		colTableMap[stmt.TableName+"."+col.Name] = i
-		if stmt.TableAlias != "" {
-			colTableMap[stmt.TableAlias+"."+col.Name] = i
-		}
-		colTableMap[col.Name] = i
-	}
-
-	leftLen := len(leftMeta.Schema.Columns)
-	rightLen := len(rightMeta.Schema.Columns)
-	for i, col := range rightMeta.Schema.Columns {
-		combinedSchema.Columns = append(combinedSchema.Columns, col)
-		colTableMap[join.TableName+"."+col.Name] = leftLen + i
-		if join.TableAlias != "" {
-			colTableMap[join.TableAlias+"."+col.Name] = leftLen + i
-		}
-		if _, exists := colTableMap[col.Name]; !exists {
-			colTableMap[col.Name] = leftLen + i
-		}
-	}
-
-	// Create NULL rows for outer joins
-	nullRightRow := make([]catalog.Value, rightLen)
-	for i, col := range rightMeta.Schema.Columns {
-		nullRightRow[i] = catalog.Null(col.Type)
-	}
-	nullLeftRow := make([]catalog.Value, leftLen)
-	for i, col := range leftMeta.Schema.Columns {
-		nullLeftRow[i] = catalog.Null(col.Type)
-	}
-
-	// leftRows / rightRows were materialised by joinInput above.
-
-	// Perform join based on type
-	var joinedRows [][]catalog.Value
-
-	switch join.JoinType {
-	case "INNER":
-		for _, leftRow := range leftRows {
-			for _, rightRow := range rightRows {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], rightRow)
-
-				match, err := e.evalJoinConditionMVCC(join.Condition, combinedSchema, combinedRow, colTableMap)
-				if err != nil {
-					return nil, err
-				}
-				if match {
-					joinedRows = append(joinedRows, combinedRow)
-				}
-			}
-		}
-
-	case "LEFT":
-		for _, leftRow := range leftRows {
-			foundMatch := false
-			for _, rightRow := range rightRows {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], rightRow)
-
-				match, err := e.evalJoinConditionMVCC(join.Condition, combinedSchema, combinedRow, colTableMap)
-				if err != nil {
-					return nil, err
-				}
-				if match {
-					foundMatch = true
-					joinedRows = append(joinedRows, combinedRow)
-				}
-			}
-			if !foundMatch {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], nullRightRow)
-				joinedRows = append(joinedRows, combinedRow)
-			}
-		}
-
-	case "RIGHT":
-		rightRowMatches := make(map[int]bool)
-		for _, leftRow := range leftRows {
-			for i, rightRow := range rightRows {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], rightRow)
-
-				match, err := e.evalJoinConditionMVCC(join.Condition, combinedSchema, combinedRow, colTableMap)
-				if err != nil {
-					return nil, err
-				}
-				if match {
-					rightRowMatches[i] = true
-					joinedRows = append(joinedRows, combinedRow)
-				}
-			}
-		}
-		// Add unmatched right rows
-		for i, rightRow := range rightRows {
-			if !rightRowMatches[i] {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, nullLeftRow)
-				copy(combinedRow[leftLen:], rightRow)
-				joinedRows = append(joinedRows, combinedRow)
-			}
-		}
-
-	case "FULL":
-		// Track which left and right rows have been matched
-		leftRowMatches := make(map[int]bool)
-		rightRowMatches := make(map[int]bool)
-
-		// Match left with right
-		for i, leftRow := range leftRows {
-			for j, rightRow := range rightRows {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], rightRow)
-
-				match, err := e.evalJoinConditionMVCC(join.Condition, combinedSchema, combinedRow, colTableMap)
-				if err != nil {
-					return nil, err
-				}
-				if match {
-					leftRowMatches[i] = true
-					rightRowMatches[j] = true
-					joinedRows = append(joinedRows, combinedRow)
-				}
-			}
-		}
-
-		// Add unmatched left rows with NULLs for right side
-		for i, leftRow := range leftRows {
-			if !leftRowMatches[i] {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], nullRightRow)
-				joinedRows = append(joinedRows, combinedRow)
-			}
-		}
-
-		// Add unmatched right rows with NULLs for left side
-		for j, rightRow := range rightRows {
-			if !rightRowMatches[j] {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, nullLeftRow)
-				copy(combinedRow[leftLen:], rightRow)
-				joinedRows = append(joinedRows, combinedRow)
-			}
-		}
-
-	case "CROSS":
-		// CROSS JOIN: Cartesian product of both tables (no condition)
-		for _, leftRow := range leftRows {
-			for _, rightRow := range rightRows {
-				combinedRow := make([]catalog.Value, leftLen+rightLen)
-				copy(combinedRow, leftRow)
-				copy(combinedRow[leftLen:], rightRow)
-				joinedRows = append(joinedRows, combinedRow)
-			}
-		}
-	}
-
-	// Apply WHERE filter
-	var filteredRows [][]catalog.Value
-	for _, row := range joinedRows {
-		if stmt.Where != nil {
-			match, err := e.evalJoinConditionMVCC(stmt.Where, combinedSchema, row, colTableMap)
-			if err != nil {
-				return nil, err
-			}
-			if !match {
-				continue
-			}
-		}
-		filteredRows = append(filteredRows, row)
-	}
-
-	// Determine output columns
-	var outputCols []string
-	var colIndices []int
-
-	if len(stmt.Columns) == 1 && stmt.Columns[0].Star {
-		for i, c := range combinedSchema.Columns {
-			outputCols = append(outputCols, c.Name)
-			colIndices = append(colIndices, i)
-		}
-	} else {
-		for _, sc := range stmt.Columns {
-			idx, ok := colTableMap[sc.Name]
-			if !ok {
-				return nil, fmt.Errorf("unknown column: %s", sc.Name)
-			}
-			if sc.Alias != "" {
-				outputCols = append(outputCols, sc.Alias)
-			} else {
-				// Drop any table qualifier so a joined projection's column names
-				// match those of a single-table SELECT (matters for UNION and for
-				// a recursive CTE whose recursive term is a JOIN).
-				parts := splitQualifiedName(sc.Name)
-				outputCols = append(outputCols, parts[len(parts)-1])
-			}
-			colIndices = append(colIndices, idx)
-		}
-	}
-
-	// Project columns
-	resultRows := make([][]catalog.Value, len(filteredRows))
-	for i, row := range filteredRows {
-		projectedRow := make([]catalog.Value, len(colIndices))
-		for j, idx := range colIndices {
-			projectedRow[j] = row[idx]
-		}
-		resultRows[i] = projectedRow
-	}
-
-	// Apply ORDER BY
-	if len(stmt.OrderBy) > 0 {
-		orderByIndices := make([]int, len(stmt.OrderBy))
-		for i, ob := range stmt.OrderBy {
-			idx, ok := colTableMap[ob.Column]
-			if !ok {
-				return nil, fmt.Errorf("unknown column in ORDER BY: %s", ob.Column)
-			}
-			orderByIndices[i] = idx
-		}
-		sortRowsMVCC(filteredRows, stmt.OrderBy, orderByIndices)
-		for i, row := range filteredRows {
-			projectedRow := make([]catalog.Value, len(colIndices))
-			for j, idx := range colIndices {
-				projectedRow[j] = row[idx]
-			}
-			resultRows[i] = projectedRow
-		}
-	}
-
-	// Apply LIMIT/OFFSET
-	if stmt.Offset != nil && *stmt.Offset > 0 {
-		offset := int(*stmt.Offset)
-		if offset >= len(resultRows) {
-			resultRows = nil
-		} else {
-			resultRows = resultRows[offset:]
-		}
-	}
-	if stmt.Limit != nil {
-		limit := int(*stmt.Limit)
-		if limit < len(resultRows) {
-			resultRows = resultRows[:limit]
-		}
-	}
-
-	// Apply DISTINCT / DISTINCT ON
-	if stmt.Distinct {
-		if len(stmt.DistinctOn) > 0 {
-			resultRows = deduplicateRowsOn(resultRows, stmt.DistinctOn, outputCols)
-		} else {
-			resultRows = deduplicateRows(resultRows)
-		}
-	}
-
-	return &Result{
-		Columns: outputCols,
-		Rows:    resultRows,
-	}, nil
-}
-
 // evalJoinConditionMVCC evaluates a join condition for MVCC executor.
 func (e *MVCCExecutor) evalJoinConditionMVCC(expr ast.Expression, schema *catalog.Schema, row []catalog.Value, colMap map[string]int) (bool, error) {
 	switch ex := expr.(type) {
@@ -2977,11 +1991,9 @@ func (e *MVCCExecutor) evalJoinConditionMVCC(expr ast.Expression, schema *catalo
 		}
 	case *ast.UnaryExpr:
 		if ex.Op == token.TOKEN_NOT {
-			result, err := e.evalJoinConditionMVCC(ex.Expr, schema, row, colMap)
-			if err != nil {
-				return false, err
-			}
-			return !result, nil
+			return evalNot(ex.Expr, func(expr ast.Expression) (bool, error) {
+				return e.evalJoinConditionMVCC(expr, schema, row, colMap)
+			})
 		}
 	}
 	return false, fmt.Errorf("unsupported join condition type: %T", expr)
@@ -3127,142 +2139,6 @@ func canUseIndexExecutionFastPathMVCC(stmt *ast.SelectStmt) bool {
 	return true
 }
 
-// executeAlter handles ALTER TABLE statements.
-func (e *MVCCExecutor) executeAlter(stmt *ast.AlterTableStmt) (*Result, error) {
-	meta, err := e.mtm.GetTableMeta(stmt.TableName)
-	if err != nil {
-		return nil, fmt.Errorf("table %q does not exist", stmt.TableName)
-	}
-
-	switch stmt.Action {
-	case "ADD COLUMN":
-		// Check if column already exists
-		for _, col := range meta.Schema.Columns {
-			if strings.EqualFold(col.Name, stmt.ColumnDef.Name) {
-				return nil, fmt.Errorf("column %q already exists in table %q", stmt.ColumnDef.Name, stmt.TableName)
-			}
-		}
-		// Add the new column to schema
-		newCol := catalog.Column{
-			Name:       stmt.ColumnDef.Name,
-			Type:       stmt.ColumnDef.Type,
-			Length:     stmt.ColumnDef.Length,
-			Unique:     stmt.ColumnDef.Unique,
-			NotNull:    stmt.ColumnDef.NotNull,
-			HasDefault: stmt.ColumnDef.HasDefault,
-		}
-		// Handle default value
-		if stmt.ColumnDef.HasDefault && stmt.ColumnDef.Default != nil {
-			if lit, ok := stmt.ColumnDef.Default.(*ast.LiteralExpr); ok {
-				val := lit.Value
-				newCol.DefaultValue = &val
-			}
-		}
-		meta.Schema.Columns = append(meta.Schema.Columns, newCol)
-		meta.Columns = meta.Schema.Columns
-		// Persist updated metadata
-		if err := e.mtm.UpdateTableMeta(meta); err != nil {
-			return nil, fmt.Errorf("failed to update table metadata: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Column %q added to table %q.", stmt.ColumnDef.Name, stmt.TableName)}, nil
-
-	case "DROP COLUMN":
-		// Find and remove the column
-		idx := -1
-		for i, col := range meta.Schema.Columns {
-			if strings.EqualFold(col.Name, stmt.ColumnName) {
-				idx = i
-				break
-			}
-		}
-		if idx == -1 {
-			return nil, fmt.Errorf("column %q does not exist in table %q", stmt.ColumnName, stmt.TableName)
-		}
-		// Remove column from schema
-		meta.Schema.Columns = append(meta.Schema.Columns[:idx], meta.Schema.Columns[idx+1:]...)
-		meta.Columns = meta.Schema.Columns
-		// Persist updated metadata
-		if err := e.mtm.UpdateTableMeta(meta); err != nil {
-			return nil, fmt.Errorf("failed to update table metadata: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Column %q dropped from table %q.", stmt.ColumnName, stmt.TableName)}, nil
-
-	case "RENAME TO":
-		// Rename the table
-		if err := e.mtm.RenameTable(stmt.TableName, stmt.NewName); err != nil {
-			return nil, fmt.Errorf("failed to rename table: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Table %q renamed to %q.", stmt.TableName, stmt.NewName)}, nil
-
-	case "RENAME COLUMN":
-		// Find and rename the column
-		found := false
-		for i, col := range meta.Schema.Columns {
-			if strings.EqualFold(col.Name, stmt.ColumnName) {
-				meta.Schema.Columns[i].Name = stmt.NewName
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("column %q does not exist in table %q", stmt.ColumnName, stmt.TableName)
-		}
-		meta.Columns = meta.Schema.Columns
-		// Persist updated metadata
-		if err := e.mtm.UpdateTableMeta(meta); err != nil {
-			return nil, fmt.Errorf("failed to update table metadata: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Column %q renamed to %q in table %q.", stmt.ColumnName, stmt.NewName, stmt.TableName)}, nil
-
-	case "ADD CONSTRAINT":
-		if stmt.ConstraintType != "UNIQUE" {
-			return nil, fmt.Errorf("unsupported constraint type: %s", stmt.ConstraintType)
-		}
-		for _, colName := range stmt.ConstraintCols {
-			found := false
-			for i, col := range meta.Schema.Columns {
-				if strings.EqualFold(col.Name, colName) {
-					meta.Schema.Columns[i].Unique = true
-					found = true
-					break
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("column %q does not exist in table %q", colName, stmt.TableName)
-			}
-		}
-		meta.Columns = meta.Schema.Columns
-		if err := e.mtm.UpdateTableMeta(meta); err != nil {
-			return nil, fmt.Errorf("failed to update table metadata: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Unique constraint %q added to table %q.", stmt.ConstraintName, stmt.TableName)}, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported ALTER TABLE action: %s", stmt.Action)
-	}
-}
-
-// executeTruncate handles TRUNCATE TABLE statements.
-func (e *MVCCExecutor) executeTruncate(stmt *ast.TruncateTableStmt) (*Result, error) {
-	// Verify table exists
-	_, err := e.mtm.GetTableMeta(stmt.TableName)
-	if err != nil {
-		return nil, fmt.Errorf("table %q does not exist", stmt.TableName)
-	}
-
-	// Truncate the table (delete all rows)
-	count, err := e.mtm.TruncateTable(stmt.TableName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to truncate table: %w", err)
-	}
-
-	return &Result{
-		Message:      fmt.Sprintf("Table %q truncated. %d row(s) deleted.", stmt.TableName, count),
-		RowsAffected: count,
-	}, nil
-}
-
-// executeShow handles SHOW statements.
 func (e *MVCCExecutor) executeShow(stmt *ast.ShowStmt) (*Result, error) {
 	switch stmt.ShowType {
 	case "TABLES":
@@ -3308,9 +2184,13 @@ func (e *MVCCExecutor) executeShow(stmt *ast.ShowStmt) (*Result, error) {
 		}
 		var triggers []*catalog.TriggerMeta
 		if stmt.TableName != "" {
-			triggers = e.triggerCat.GetTriggersForTable(stmt.TableName)
+			triggers = e.triggerCat.GetTriggersForTable(e.qualify(stmt.TableName))
 		} else {
-			triggers = e.triggerCat.ListAllTriggers()
+			for _, t := range e.triggerCat.ListAllTriggers() {
+				if db, _ := catalog.SplitQualified(t.TableName); db == "" || db == e.mtm.Catalog().Database() {
+					triggers = append(triggers, t)
+				}
+			}
 		}
 		result := &Result{
 			Columns: []string{"trigger_name", "table_name", "timing", "event", "for_each", "function", "enabled"},
@@ -3325,9 +2205,10 @@ func (e *MVCCExecutor) executeShow(stmt *ast.ShowStmt) (*Result, error) {
 			if !t.Enabled {
 				enabled = "NO"
 			}
+			_, table := catalog.SplitQualified(t.TableName)
 			result.Rows = append(result.Rows, []catalog.Value{
 				catalog.NewText(t.Name),
-				catalog.NewText(t.TableName),
+				catalog.NewText(table),
 				catalog.NewText(t.Timing.String()),
 				catalog.NewText(t.Event.String()),
 				catalog.NewText(forEach),
@@ -3477,13 +2358,12 @@ func (e *MVCCExecutor) validateCheckConstraints(schema *catalog.Schema, values [
 			return fmt.Errorf("invalid CHECK expression for column %s: %w", col.Name, err)
 		}
 
-		// Evaluate the CHECK expression with the row values
-		result, err := e.evalCondition(expr, schema, values, nil)
+		// Only a condition that is false is a violation, not one on NULL.
+		violated, err := e.evalCondition(not(expr), schema, values, nil)
 		if err != nil {
 			return fmt.Errorf("error evaluating CHECK constraint for column %s: %w", col.Name, err)
 		}
-
-		if !result {
+		if violated {
 			return fmt.Errorf("CHECK constraint violated for column %s (value: %v)", col.Name, values[i])
 		}
 	}
@@ -3524,6 +2404,11 @@ func (e *MVCCExecutor) evalCastExpr(cast *ast.CastExpr, schema *catalog.Schema, 
 				return catalog.NewInt32(1), nil
 			}
 			return catalog.NewInt32(0), nil
+		case catalog.TypeFloat64:
+			if n := math.RoundToEven(val.Float64); n >= math.MinInt32 && n <= math.MaxInt32 {
+				return catalog.NewInt32(int32(n)), nil
+			}
+			return catalog.Value{}, fmt.Errorf("value %v out of range for INT", val)
 		}
 
 	case catalog.TypeInt64:
@@ -3543,10 +2428,40 @@ func (e *MVCCExecutor) evalCastExpr(cast *ast.CastExpr, schema *catalog.Schema, 
 				return catalog.NewInt64(1), nil
 			}
 			return catalog.NewInt64(0), nil
+		case catalog.TypeFloat64:
+			if n := math.RoundToEven(val.Float64); n >= math.MinInt64 && n < math.MaxInt64 {
+				return catalog.NewInt64(int64(n)), nil
+			}
+			return catalog.Value{}, fmt.Errorf("value %v out of range for BIGINT", val)
+		}
+
+	case catalog.TypeFloat64:
+		if n, ok := toNumeric(val); ok {
+			return catalog.NewFloat64(n), nil
+		}
+		if val.Type == catalog.TypeText {
+			n, err := strconv.ParseFloat(strings.TrimSpace(val.Text), 64)
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				return catalog.Value{}, fmt.Errorf("cannot cast '%s' to FLOAT", val.Text)
+			}
+			return catalog.NewFloat64(n), nil
+		}
+
+	case catalog.TypeDate:
+		switch val.Type {
+		case catalog.TypeText:
+			return coerceValueMVCC(val, catalog.TypeDate)
+		case catalog.TypeDate:
+			return val, nil
+		case catalog.TypeTimestamp:
+			y, m, d := val.Timestamp.Date()
+			return catalog.NewDate(time.Date(y, m, d, 0, 0, 0, 0, time.UTC)), nil
 		}
 
 	case catalog.TypeText:
 		switch val.Type {
+		case catalog.TypeFloat64, catalog.TypeDate, catalog.TypeJSON:
+			return catalog.NewText(val.String()), nil
 		case catalog.TypeInt32:
 			return catalog.NewText(strconv.FormatInt(int64(val.Int32), 10)), nil
 		case catalog.TypeInt64:
@@ -4055,125 +2970,7 @@ func (e *MVCCExecutor) executeSelectFromView(outerStmt *ast.SelectStmt, viewDef 
 		copy(viewResult.Columns, viewDef.Columns)
 	}
 
-	// If outer query is SELECT * FROM view, return view result directly
-	if len(outerStmt.Columns) == 1 && outerStmt.Columns[0].Star {
-		return viewResult, nil
-	}
-
-	// Build a schema for the view result to evaluate WHERE/projections
-	viewSchema := &catalog.Schema{Columns: make([]catalog.Column, len(viewResult.Columns))}
-	for i, colName := range viewResult.Columns {
-		colType := catalog.TypeUnknown
-		if len(viewResult.Rows) > 0 {
-			colType = viewResult.Rows[0][i].Type
-		}
-		viewSchema.Columns[i] = catalog.Column{Name: colName, Type: colType}
-	}
-
-	// Filter view rows using outer WHERE
-	var filtered [][]catalog.Value
-	for _, row := range viewResult.Rows {
-		if outerStmt.Where != nil {
-			match, err := e.evalCondition(outerStmt.Where, viewSchema, row, tx)
-			if err != nil {
-				return nil, err
-			}
-			if !match {
-				continue
-			}
-		}
-		filtered = append(filtered, row)
-	}
-
-	// Build output column names
-	var outCols []string
-	for _, sc := range outerStmt.Columns {
-		if sc.Star {
-			outCols = append(outCols, viewResult.Columns...)
-			continue
-		}
-		if sc.Expression != nil {
-			alias := sc.Alias
-			if alias == "" {
-				alias = "expr"
-			}
-			outCols = append(outCols, alias)
-			continue
-		}
-		if sc.Alias != "" {
-			outCols = append(outCols, sc.Alias)
-		} else {
-			outCols = append(outCols, sc.Name)
-		}
-	}
-
-	// Build output rows
-	var outRows [][]catalog.Value
-	hasStar := false
-	for _, sc := range outerStmt.Columns {
-		if sc.Star {
-			hasStar = true
-			break
-		}
-	}
-
-	for _, row := range filtered {
-		if !hasStar {
-			outRow := make([]catalog.Value, len(outerStmt.Columns))
-			for i, sc := range outerStmt.Columns {
-				if sc.Expression != nil {
-					val, err := e.evalExpr(sc.Expression, viewSchema, row, tx)
-					if err != nil {
-						return nil, err
-					}
-					outRow[i] = val
-					continue
-				}
-				col, idx := viewSchema.ColumnByName(sc.Name)
-				if col == nil {
-					return nil, fmt.Errorf("unknown column '%s' in view '%s'", sc.Name, viewDef.Name)
-				}
-				outRow[i] = row[idx]
-			}
-			outRows = append(outRows, outRow)
-			continue
-		}
-
-		// STAR present - expand into the outCols layout
-		outRow := make([]catalog.Value, len(outCols))
-		pos := 0
-		for _, sc := range outerStmt.Columns {
-			if sc.Star {
-				for i := 0; i < len(viewResult.Columns); i++ {
-					if i < len(row) {
-						outRow[pos] = row[i]
-					} else {
-						outRow[pos] = catalog.Null(catalog.TypeUnknown)
-					}
-					pos++
-				}
-				continue
-			}
-			if sc.Expression != nil {
-				val, err := e.evalExpr(sc.Expression, viewSchema, row, tx)
-				if err != nil {
-					return nil, err
-				}
-				outRow[pos] = val
-				pos++
-				continue
-			}
-			col, idx := viewSchema.ColumnByName(sc.Name)
-			if col == nil {
-				return nil, fmt.Errorf("unknown column '%s' in view '%s'", sc.Name, viewDef.Name)
-			}
-			outRow[pos] = row[idx]
-			pos++
-		}
-		outRows = append(outRows, outRow)
-	}
-
-	return &Result{Columns: outCols, Rows: outRows}, nil
+	return e.executeSelectFromCTE(outerStmt, viewResult, tx)
 }
 
 // executeSelectInformationSchema answers a SELECT against an information_schema.*
@@ -4426,241 +3223,7 @@ func sortRowsMVCC(rows [][]catalog.Value, orderBy []ast.OrderByClause, orderByIn
 
 // compareValuesForSortMVCC compares two values for sorting.
 func compareValuesForSortMVCC(left, right catalog.Value) int {
-	if left.IsNull && right.IsNull {
-		return 0
-	}
-	if left.IsNull {
-		return 1
-	}
-	if right.IsNull {
-		return -1
-	}
-
-	switch left.Type {
-	case catalog.TypeInt32:
-		if right.Type == catalog.TypeInt64 {
-			if int64(left.Int32) < right.Int64 {
-				return -1
-			} else if int64(left.Int32) > right.Int64 {
-				return 1
-			}
-			return 0
-		}
-		if left.Int32 < right.Int32 {
-			return -1
-		} else if left.Int32 > right.Int32 {
-			return 1
-		}
-		return 0
-
-	case catalog.TypeInt64:
-		if right.Type == catalog.TypeInt32 {
-			if left.Int64 < int64(right.Int32) {
-				return -1
-			} else if left.Int64 > int64(right.Int32) {
-				return 1
-			}
-			return 0
-		}
-		if left.Int64 < right.Int64 {
-			return -1
-		} else if left.Int64 > right.Int64 {
-			return 1
-		}
-		return 0
-
-	case catalog.TypeText:
-		return strings.Compare(left.Text, right.Text)
-
-	case catalog.TypeBool:
-		if left.Bool == right.Bool {
-			return 0
-		}
-		if !left.Bool {
-			return -1
-		}
-		return 1
-
-	case catalog.TypeTimestamp:
-		if left.Timestamp.Before(right.Timestamp) {
-			return -1
-		} else if left.Timestamp.After(right.Timestamp) {
-			return 1
-		}
-		return 0
-	}
-	return 0
-}
-
-// executeSelectWithWindowFunctions handles SELECT with window functions using MVCC.
-func (e *MVCCExecutor) executeSelectWithWindowFunctions(stmt *ast.SelectStmt, tx *txn.Transaction) (*Result, error) {
-	cat := e.mtm.Catalog()
-	meta, err := cat.GetTable(stmt.TableName)
-	if err != nil {
-		return nil, err
-	}
-
-	// First, scan all rows that match WHERE clause
-	var allRows [][]catalog.Value
-
-	err = e.mtm.Scan(stmt.TableName, tx, func(row *catalog.MVCCRow) (bool, error) {
-		// Apply WHERE filter
-		if stmt.Where != nil {
-			match, evalErr := e.evalCondition(stmt.Where, meta.Schema, row.Values, tx)
-			if evalErr != nil {
-				return false, evalErr
-			}
-			if !match {
-				return true, nil // continue scanning
-			}
-		}
-
-		rowCopy := make([]catalog.Value, len(row.Values))
-		copy(rowCopy, row.Values)
-		allRows = append(allRows, rowCopy)
-		return true, nil // continue
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Determine output columns
-	var outputCols []string
-	for _, col := range stmt.Columns {
-		if col.Star {
-			for _, c := range meta.Schema.Columns {
-				outputCols = append(outputCols, c.Name)
-			}
-		} else if col.Alias != "" {
-			outputCols = append(outputCols, col.Alias)
-		} else if col.Name != "" {
-			outputCols = append(outputCols, col.Name)
-		} else if col.Expression != nil {
-			if wf, ok := col.Expression.(*ast.WindowFuncExpr); ok {
-				outputCols = append(outputCols, wf.Function)
-			} else {
-				outputCols = append(outputCols, "expr")
-			}
-		}
-	}
-
-	// Build output rows with window function results
-	outputRows := make([][]catalog.Value, len(allRows))
-	for i := range outputRows {
-		outputRows[i] = make([]catalog.Value, len(stmt.Columns))
-	}
-
-	// Process each column
-	for colIdx, col := range stmt.Columns {
-		if col.Star {
-			continue // handled separately
-		}
-
-		if wf, ok := col.Expression.(*ast.WindowFuncExpr); ok {
-			// This is a window function - compute values for all rows
-			windowValues, err := computeWindowFunction(wf, allRows, meta.Schema, func(x ast.Expression) (catalog.Value, error) {
-				return e.evalExpr(x, meta.Schema, nil, tx)
-			})
-			if err != nil {
-				return nil, err
-			}
-			for rowIdx, val := range windowValues {
-				outputRows[rowIdx][colIdx] = val
-			}
-		} else if col.Name != "" {
-			// Regular column
-			_, idx := meta.Schema.ColumnByName(col.Name)
-			if idx < 0 {
-				return nil, fmt.Errorf("unknown column: %s", col.Name)
-			}
-			for rowIdx, row := range allRows {
-				outputRows[rowIdx][colIdx] = row[idx]
-			}
-		} else if col.Expression != nil {
-			// Other expression
-			for rowIdx, row := range allRows {
-				val, err := e.evalExpr(col.Expression, meta.Schema, row, tx)
-				if err != nil {
-					return nil, err
-				}
-				outputRows[rowIdx][colIdx] = val
-			}
-		}
-	}
-
-	// Handle SELECT * expansion
-	starOffset := 0
-	for colIdx, col := range stmt.Columns {
-		if col.Star {
-			for rowIdx, row := range allRows {
-				for i := range meta.Schema.Columns {
-					if colIdx+starOffset+i < len(outputRows[rowIdx]) {
-						outputRows[rowIdx][colIdx+starOffset+i] = row[i]
-					}
-				}
-			}
-			starOffset += len(meta.Schema.Columns) - 1
-		}
-	}
-
-	// Apply ORDER BY if present
-	if len(stmt.OrderBy) > 0 {
-		orderByIndices := make([]int, len(stmt.OrderBy))
-		for i, ob := range stmt.OrderBy {
-			_, idx := meta.Schema.ColumnByName(ob.Column)
-			if idx < 0 {
-				return nil, fmt.Errorf("unknown column in ORDER BY: %s", ob.Column)
-			}
-			orderByIndices[i] = idx
-		}
-
-		type indexedRow struct {
-			origIdx   int
-			outputRow []catalog.Value
-			sortRow   []catalog.Value
-		}
-		indexed := make([]indexedRow, len(allRows))
-		for i := range allRows {
-			indexed[i] = indexedRow{origIdx: i, outputRow: outputRows[i], sortRow: allRows[i]}
-		}
-
-		sort.SliceStable(indexed, func(i, j int) bool {
-			for k, ob := range stmt.OrderBy {
-				idx := orderByIndices[k]
-				cmp := compareValuesForSortMVCC(indexed[i].sortRow[idx], indexed[j].sortRow[idx])
-				if cmp != 0 {
-					if ob.Desc {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
-			}
-			return false
-		})
-
-		for i, ir := range indexed {
-			outputRows[i] = ir.outputRow
-		}
-	}
-
-	// Apply LIMIT/OFFSET
-	if stmt.Offset != nil && *stmt.Offset > 0 {
-		if int(*stmt.Offset) >= len(outputRows) {
-			outputRows = nil
-		} else {
-			outputRows = outputRows[*stmt.Offset:]
-		}
-	}
-	if stmt.Limit != nil && *stmt.Limit >= 0 {
-		if int(*stmt.Limit) < len(outputRows) {
-			outputRows = outputRows[:*stmt.Limit]
-		}
-	}
-
-	return &Result{
-		Columns: outputCols,
-		Rows:    outputRows,
-	}, nil
+	return compareValuesForSort(left, right)
 }
 
 // executeSelectWithLateralJoin handles SELECT with a LATERAL join for MVCC.
@@ -4731,7 +3294,11 @@ func (e *MVCCExecutor) executeSelectWithLateralJoin(stmt *ast.SelectStmt, tx *tx
 		}
 
 		if subResult == nil || len(subResult.Rows) == 0 {
-			if join.JoinType == "LEFT" || join.JoinType == "CROSS" {
+			// Only LEFT JOIN LATERAL pads with NULLs on an empty correlated
+			// result; CROSS JOIN LATERAL (and comma-LATERAL, which parses
+			// as JoinType "CROSS") must drop the outer row instead. See
+			// AUDIT_2026-10.md finding Q5.
+			if join.JoinType == "LEFT" {
 				if schemaInitialized {
 					nullRightRow := make([]catalog.Value, rightLen)
 					for i := 0; i < rightLen; i++ {
@@ -5201,17 +3768,22 @@ func (e *MVCCExecutor) executeMerge(stmt *ast.MergeStmt, tx *txn.Transaction) (*
 							newRow[colIdx] = val
 						}
 
-						if err := e.mtm.MarkDeleted(targetInfo.rid, tx); err != nil {
-							return nil, err
-						}
-						if _, err := e.mtm.Insert(stmt.TargetTable, newRow, tx); err != nil {
-							return nil, err
+						// Routed through the shared write-back helper
+						// (constraints, triggers, index maintenance,
+						// and the lost-update-race lock in
+						// MarkDeleted) instead of raw MarkDeleted +
+						// Insert — see AUDIT_2026-10.md finding Q2.
+						cands := []mvccUpdateCandidate{{rid: targetInfo.rid, oldRow: targetInfo.values, newRow: newRow}}
+						if err := e.applyMVCCUpdates(stmt.TargetTable, targetMeta, cands, tx); err != nil {
+							return nil, fmt.Errorf("MERGE UPDATE: %w", err)
 						}
 						rowsUpdated++
 
 					case "DELETE":
-						if err := e.mtm.MarkDeleted(targetInfo.rid, tx); err != nil {
-							return nil, err
+						// See AUDIT_2026-10.md finding Q2.
+						cands := []mvccDeleteCandidate{{rid: targetInfo.rid, values: targetInfo.values}}
+						if err := e.applyMVCCDeletes(stmt.TargetTable, targetMeta, cands, tx); err != nil {
+							return nil, fmt.Errorf("MERGE DELETE: %w", err)
 						}
 						rowsDeleted++
 
@@ -5309,8 +3881,12 @@ func (e *MVCCExecutor) executeMerge(stmt *ast.MergeStmt, tx *txn.Transaction) (*
 						}
 					}
 
-					if _, err := e.mtm.Insert(stmt.TargetTable, newRow, tx); err != nil {
-						return nil, err
+					// Routed through the shared insert helper
+					// (uniqueness, FK, trigger, and index checks)
+					// instead of a raw mtm.Insert — see
+					// AUDIT_2026-10.md finding Q2.
+					if err := e.insertRowWithChecksMVCC(stmt.TargetTable, targetMeta, newRow, tx); err != nil {
+						return nil, fmt.Errorf("MERGE INSERT: %w", err)
 					}
 					rowsInserted++
 
@@ -5326,6 +3902,28 @@ func (e *MVCCExecutor) executeMerge(stmt *ast.MergeStmt, tx *txn.Transaction) (*
 		Message:      fmt.Sprintf("MERGE: %d row(s) inserted, %d row(s) updated, %d row(s) deleted.", rowsInserted, rowsUpdated, rowsDeleted),
 		RowsAffected: rowsInserted + rowsUpdated + rowsDeleted,
 	}, nil
+}
+
+// insertRowWithChecksMVCC inserts an already-built row with the same
+// constraint/trigger/index handling as a plain INSERT's per-row path
+// (checkForeignKeys, BEFORE/AFTER INSERT triggers, storeRow) — used by MERGE's WHEN NOT MATCHED THEN INSERT,
+// which (unlike ast.InsertStmt-driven INSERT) already has the row fully
+// materialized rather than needing column-list mapping. See
+// AUDIT_2026-10.md finding Q2.
+func (e *MVCCExecutor) insertRowWithChecksMVCC(tableName string, meta *catalog.TableMeta, newRow []catalog.Value, tx *txn.Transaction) error {
+	if err := e.checkForeignKeys(meta, newRow, tx); err != nil {
+		return err
+	}
+	if err := e.fireBeforeInsertTriggers(tableName, newRow, meta.Schema); err != nil {
+		return fmt.Errorf("BEFORE INSERT trigger failed: %w", err)
+	}
+	if err := e.storeRow(meta, newRow, storage.RID{}, tx); err != nil {
+		return err
+	}
+	if err := e.fireAfterInsertTriggers(tableName, newRow, meta.Schema); err != nil {
+		return fmt.Errorf("AFTER INSERT trigger failed: %w", err)
+	}
+	return nil
 }
 
 // evalMergeExprMVCC evaluates an expression in MERGE context for MVCC.
@@ -5369,6 +3967,9 @@ func (e *MVCCExecutor) evalMergeExprMVCC(expr ast.Expression, schema *catalog.Sc
 }
 
 func evalBinaryExprValueMVCC(left catalog.Value, op token.TokenType, right catalog.Value) (catalog.Value, error) {
+	if left.Type == catalog.TypeFloat64 || right.Type == catalog.TypeFloat64 {
+		return evalArithmetic(left, right, op)
+	}
 	leftNum := valueToInt64MVCC(left)
 	rightNum := valueToInt64MVCC(right)
 
@@ -5424,7 +4025,7 @@ func (e *MVCCExecutor) fireTriggers(tableName string, timing catalog.TriggerTimi
 		return nil // Triggers not enabled
 	}
 
-	triggers := e.triggerCat.GetTriggersForTableEvent(tableName, timing, event)
+	triggers := e.triggerCat.GetTriggersForTableEvent(e.qualify(tableName), timing, event)
 	for _, trigger := range triggers {
 		if !trigger.Enabled {
 			continue
@@ -6139,17 +4740,10 @@ func (e *MVCCExecutor) executeSelectWithCTEs(stmt *ast.SelectStmt, tx *txn.Trans
 	return result, err
 }
 
-// executeSelectFromCTE executes a SELECT (WHERE / projection / aggregates /
-// GROUP BY / HAVING / ORDER BY / LIMIT) against a materialised CTE result.
-func (e *MVCCExecutor) executeSelectFromCTE(stmt *ast.SelectStmt, cteResult *Result) (*Result, error) {
-	// The CTE rows are already materialised; a nil tx is fine for evaluation.
-	return selectFromCTE(stmt, cteResult,
-		func(x ast.Expression, s *catalog.Schema, r []catalog.Value) (catalog.Value, error) {
-			return e.evalExpr(x, s, r, nil)
-		},
-		func(x ast.Expression, s *catalog.Schema, r []catalog.Value) (bool, error) {
-			return e.evalCondition(x, s, r, nil)
-		})
+// executeSelectFromCTE executes a SELECT from the materialised rows of a CTE.
+func (e *MVCCExecutor) executeSelectFromCTE(stmt *ast.SelectStmt, res *Result, tx *txn.Transaction) (*Result, error) {
+	src := newSource(stmt.TableName, stmt.TableAlias, cteResultSchema(res), res.Rows)
+	return e.selectFrom(stmt, src.schema, src.rows, tx)
 }
 
 // executeRecursiveCTEMVCC executes a recursive CTE with iterative fixed-point evaluation for MVCC.
@@ -6171,6 +4765,19 @@ func (e *MVCCExecutor) executeRecursiveCTEMVCC(cte *ast.CTE, tx *txn.Transaction
 	for i, row := range baseResult.Rows {
 		result.Rows[i] = make([]catalog.Value, len(row))
 		copy(result.Rows[i], row)
+	}
+
+	// Plain UNION (as opposed to UNION ALL) must deduplicate across the
+	// whole accumulated result, not just within an iteration — otherwise a
+	// cyclic recursive query never reaches a fixed point and runs to
+	// maxIterations. See AUDIT_2026-10.md finding Q3.
+	dedup := !cte.UnionQuery.All
+	var seen map[string]bool
+	if dedup {
+		seen = make(map[string]bool, len(result.Rows))
+		for _, row := range result.Rows {
+			seen[rowKey(row)] = true
+		}
 	}
 
 	// Iteratively execute the recursive case
@@ -6195,9 +4802,26 @@ func (e *MVCCExecutor) executeRecursiveCTEMVCC(cte *ast.CTE, tx *txn.Transaction
 			break
 		}
 
+		newRows := nextResult.Rows
+		if dedup {
+			newRows = make([][]catalog.Value, 0, len(nextResult.Rows))
+			for _, row := range nextResult.Rows {
+				key := rowKey(row)
+				if !seen[key] {
+					seen[key] = true
+					newRows = append(newRows, row)
+				}
+			}
+			if len(newRows) == 0 {
+				// Fixed point reached: the recursive term produced only
+				// rows already seen.
+				break
+			}
+		}
+
 		// Append new rows to the final result
-		result.Rows = append(result.Rows, nextResult.Rows...)
-		workingTable = nextResult
+		result.Rows = append(result.Rows, newRows...)
+		workingTable = &Result{Columns: nextResult.Columns, Rows: newRows}
 	}
 
 	return result, nil

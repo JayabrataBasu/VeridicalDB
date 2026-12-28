@@ -2,10 +2,11 @@ package exec
 
 import (
 	"fmt"
+	"math"
 	"strings"
-	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 )
 
@@ -41,51 +42,20 @@ func compareValues(left, right catalog.Value, op token.TokenType) (bool, error) 
 		return false, nil
 	}
 
-	// Type coercion for comparison
-	if left.Type != right.Type {
-		// Try to coerce right to left's type
+	_, leftIsNumber := toNumeric(left)
+	_, rightIsNumber := toNumeric(right)
+	if left.Type != right.Type && !(leftIsNumber && rightIsNumber) {
 		var err error
-		right, err = coerceValue(right, left.Type)
-		if err != nil {
+		if right, err = coerceValue(right, left.Type); err != nil {
 			return false, err
 		}
 	}
+	return compareWith(left, right, op)
+}
 
-	var cmp int // -1 = less, 0 = equal, 1 = greater
-
-	switch left.Type {
-	case catalog.TypeInt32:
-		if left.Int32 < right.Int32 {
-			cmp = -1
-		} else if left.Int32 > right.Int32 {
-			cmp = 1
-		}
-	case catalog.TypeInt64:
-		if left.Int64 < right.Int64 {
-			cmp = -1
-		} else if left.Int64 > right.Int64 {
-			cmp = 1
-		}
-	case catalog.TypeText:
-		cmp = strings.Compare(left.Text, right.Text)
-	case catalog.TypeBool:
-		if left.Bool == right.Bool {
-			cmp = 0
-		} else if !left.Bool {
-			cmp = -1
-		} else {
-			cmp = 1
-		}
-	case catalog.TypeTimestamp:
-		if left.Timestamp.Before(right.Timestamp) {
-			cmp = -1
-		} else if left.Timestamp.After(right.Timestamp) {
-			cmp = 1
-		}
-	default:
-		return false, fmt.Errorf("cannot compare type %v", left.Type)
-	}
-
+// compareWith compares two values of the same type, or two numbers.
+func compareWith(left, right catalog.Value, op token.TokenType) (bool, error) {
+	cmp := left.Compare(right)
 	switch op {
 	case token.TOKEN_EQ:
 		return cmp == 0, nil
@@ -106,128 +76,30 @@ func compareValues(left, right catalog.Value, op token.TokenType) (bool, error) 
 
 // coerceValue attempts to coerce a value to the target type.
 func coerceValue(val catalog.Value, targetType catalog.DataType) (catalog.Value, error) {
-	if val.IsNull {
-		return catalog.Null(targetType), nil
-	}
+	return coerceValueMVCC(val, targetType)
+}
 
-	if val.Type == targetType {
-		return val, nil
+func textToJSON(text string) (catalog.Value, error) {
+	if !isValidJSON(text) {
+		return catalog.Value{}, fmt.Errorf("invalid JSON: %s", text)
 	}
-
-	// Int32 to Int64
-	if val.Type == catalog.TypeInt32 && targetType == catalog.TypeInt64 {
-		return catalog.NewInt64(int64(val.Int32)), nil
-	}
-
-	// Int64 to Int32 (if in range)
-	if val.Type == catalog.TypeInt64 && targetType == catalog.TypeInt32 {
-		if val.Int64 >= -2147483648 && val.Int64 <= 2147483647 {
-			return catalog.NewInt32(int32(val.Int64)), nil
-		}
-		return catalog.Value{}, fmt.Errorf("value %d out of range for INT", val.Int64)
-	}
-
-	// String to DATE conversion
-	if val.Type == catalog.TypeText && targetType == catalog.TypeDate {
-		// Try to parse as YYYY-MM-DD
-		parsedDate, err := time.Parse("2006-01-02", val.Text)
-		if err != nil {
-			return catalog.Value{}, fmt.Errorf("invalid date format: expected YYYY-MM-DD, got %q", val.Text)
-		}
-		return catalog.NewDate(parsedDate), nil
-	}
-
-	// String to TIMESTAMP conversion (if not already handled)
-	if val.Type == catalog.TypeText && targetType == catalog.TypeTimestamp {
-		// Try to parse as RFC3339
-		parsedTime, err := time.Parse(time.RFC3339, val.Text)
-		if err != nil {
-			// Try other common formats
-			if parsedTime, err = time.Parse("2006-01-02 15:04:05", val.Text); err != nil {
-				return catalog.Value{}, fmt.Errorf("invalid timestamp format: %w", err)
-			}
-		}
-		return catalog.NewTimestamp(parsedTime), nil
-	}
-
-	return catalog.Value{}, fmt.Errorf("cannot coerce %v to %v", val.Type, targetType)
+	return catalog.NewJSON(text), nil
 }
 
 // compareValuesForSort compares two values for sorting.
 // Returns -1 if left < right, 0 if equal, 1 if left > right.
 // NULLs are sorted last (greater than any non-NULL value).
 func compareValuesForSort(left, right catalog.Value) int {
-	// Handle NULLs - NULLs sort last
-	if left.IsNull && right.IsNull {
+	// NULLs sort last
+	switch {
+	case left.IsNull && right.IsNull:
 		return 0
-	}
-	if left.IsNull {
-		return 1 // NULL is greater (sorted last)
-	}
-	if right.IsNull {
+	case left.IsNull:
+		return 1
+	case right.IsNull:
 		return -1
 	}
-
-	// Compare based on type
-	switch left.Type {
-	case catalog.TypeInt32:
-		r := right
-		if right.Type == catalog.TypeInt64 {
-			// Compare as int64
-			if int64(left.Int32) < right.Int64 {
-				return -1
-			} else if int64(left.Int32) > right.Int64 {
-				return 1
-			}
-			return 0
-		}
-		if left.Int32 < r.Int32 {
-			return -1
-		} else if left.Int32 > r.Int32 {
-			return 1
-		}
-		return 0
-
-	case catalog.TypeInt64:
-		r := right
-		if right.Type == catalog.TypeInt32 {
-			// Compare as int64
-			if left.Int64 < int64(right.Int32) {
-				return -1
-			} else if left.Int64 > int64(right.Int32) {
-				return 1
-			}
-			return 0
-		}
-		if left.Int64 < r.Int64 {
-			return -1
-		} else if left.Int64 > r.Int64 {
-			return 1
-		}
-		return 0
-
-	case catalog.TypeText:
-		return strings.Compare(left.Text, right.Text)
-
-	case catalog.TypeBool:
-		if left.Bool == right.Bool {
-			return 0
-		}
-		if !left.Bool {
-			return -1
-		}
-		return 1
-
-	case catalog.TypeTimestamp:
-		if left.Timestamp.Before(right.Timestamp) {
-			return -1
-		} else if left.Timestamp.After(right.Timestamp) {
-			return 1
-		}
-		return 0
-	}
-
-	return 0
+	return left.Compare(right)
 }
 
 // matchLikePattern matches a string against a SQL LIKE pattern.
@@ -285,6 +157,15 @@ func evalArithmetic(left, right catalog.Value, op token.TokenType) (catalog.Valu
 		return catalog.Null(catalog.TypeInt64), nil // NULL arithmetic returns NULL
 	}
 
+	if left.Type == catalog.TypeFloat64 || right.Type == catalog.TypeFloat64 {
+		l, lok := toNumeric(left)
+		r, rok := toNumeric(right)
+		if !lok || !rok {
+			return catalog.Value{}, fmt.Errorf("arithmetic not supported for types: %v and %v", left.Type, right.Type)
+		}
+		return floatArithmetic(l, r, op)
+	}
+
 	// Coerce to the larger numeric type
 	var leftInt, rightInt int64
 	var isInt bool
@@ -331,4 +212,153 @@ func evalArithmetic(left, right catalog.Value, op token.TokenType) (catalog.Valu
 	}
 
 	return catalog.NewInt64(result), nil
+}
+
+func floatArithmetic(left, right float64, op token.TokenType) (catalog.Value, error) {
+	switch op {
+	case token.TOKEN_PLUS:
+		return catalog.NewFloat64(left + right), nil
+	case token.TOKEN_MINUS:
+		return catalog.NewFloat64(left - right), nil
+	case token.TOKEN_STAR:
+		return catalog.NewFloat64(left * right), nil
+	case token.TOKEN_SLASH:
+		if right == 0 {
+			return catalog.Value{}, fmt.Errorf("division by zero")
+		}
+		return catalog.NewFloat64(left / right), nil
+	default:
+		return catalog.Value{}, fmt.Errorf("unknown arithmetic operator: %v", op)
+	}
+}
+
+// evalFloatFunction evaluates a math function when one of its arguments is a
+// decimal. It returns false if there is none, or the function is not one of
+// these.
+func evalFloatFunction(name string, args []catalog.Value) (result catalog.Value, ok bool, err error) {
+	name = strings.ToUpper(name)
+	want := 1
+	switch name {
+	case "ABS", "SQRT", "FLOOR", "CEIL", "CEILING":
+	case "POWER", "POW", "MOD":
+		want = 2
+	case "ROUND":
+		want = len(args) // the caller checks
+	default:
+		return result, false, nil
+	}
+	nums, isFloat := make([]float64, len(args)), false
+	for i, arg := range args {
+		n, numeric := toNumeric(arg)
+		if !numeric || arg.IsNull {
+			return result, false, nil
+		}
+		nums[i] = n
+		isFloat = isFloat || arg.Type == catalog.TypeFloat64
+	}
+	if len(args) != want || len(args) == 0 || len(args) > 2 || !isFloat && (name != "ROUND" || len(args) < 2) {
+		return result, false, nil
+	}
+
+	x := nums[0]
+	switch name {
+	case "ABS":
+		x = math.Abs(x)
+	case "SQRT":
+		if x < 0 {
+			return result, true, fmt.Errorf("SQRT of negative number")
+		}
+		x = math.Sqrt(x)
+	case "FLOOR":
+		x = math.Floor(x)
+	case "CEIL", "CEILING":
+		x = math.Ceil(x)
+	case "POWER", "POW":
+		x = math.Pow(x, nums[1])
+	case "MOD":
+		if nums[1] == 0 {
+			return result, true, fmt.Errorf("MOD division by zero")
+		}
+		x = math.Mod(x, nums[1])
+	case "ROUND":
+		digits := 0.0
+		if len(nums) == 2 {
+			digits = math.Trunc(nums[1])
+		}
+		if scale := math.Pow(10, digits); scale == 0 {
+			x = 0
+		} else if scaled := x * scale; !math.IsInf(scaled, 0) { // else x has no digits to drop
+			x = math.Round(scaled) / scale
+		}
+	}
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return result, true, fmt.Errorf("%s result is out of range", name)
+	}
+	if !isFloat {
+		return catalog.NewInt64(int64(x)), true, nil // ROUND(1234, -2)
+	}
+	return catalog.NewFloat64(x), true, nil
+}
+
+// negate returns the condition that is true exactly when expr is false. That is
+// not the same as "not true": a condition on NULL is neither, so NOT must not
+// simply invert the result. It returns false for an expression it cannot negate.
+func negate(expr ast.Expression) (ast.Expression, bool) {
+	switch ex := expr.(type) {
+	case *ast.BinaryExpr:
+		opposite := map[token.TokenType]token.TokenType{
+			token.TOKEN_EQ: token.TOKEN_NE, token.TOKEN_NE: token.TOKEN_EQ,
+			token.TOKEN_LT: token.TOKEN_GE, token.TOKEN_GE: token.TOKEN_LT,
+			token.TOKEN_GT: token.TOKEN_LE, token.TOKEN_LE: token.TOKEN_GT,
+		}
+		if op, ok := opposite[ex.Op]; ok {
+			return &ast.BinaryExpr{Left: ex.Left, Op: op, Right: ex.Right}, true
+		}
+		if ex.Op != token.TOKEN_AND && ex.Op != token.TOKEN_OR {
+			return nil, false
+		}
+		op := token.TOKEN_AND
+		if ex.Op == token.TOKEN_AND {
+			op = token.TOKEN_OR
+		}
+		return &ast.BinaryExpr{Left: not(ex.Left), Op: op, Right: not(ex.Right)}, true
+	case *ast.UnaryExpr:
+		return ex.Expr, ex.Op == token.TOKEN_NOT
+	case *ast.InExpr:
+		n := *ex
+		n.Not = !ex.Not
+		return &n, true
+	case *ast.BetweenExpr:
+		n := *ex
+		n.Not = !ex.Not
+		return &n, true
+	case *ast.LikeExpr:
+		n := *ex
+		n.Not = !ex.Not
+		return &n, true
+	case *ast.IsNullExpr:
+		n := *ex
+		n.Not = !ex.Not
+		return &n, true
+	case *ast.ExistsExpr:
+		n := *ex
+		n.Not = !ex.Not
+		return &n, true
+	case *ast.ColumnRef, *ast.FunctionExpr, *ast.CaseExpr, *ast.CastExpr, *ast.SubqueryExpr:
+		return &ast.BinaryExpr{Left: expr, Op: token.TOKEN_EQ, Right: &ast.LiteralExpr{Value: catalog.NewBool(false)}}, true
+	}
+	return nil, false
+}
+
+func not(expr ast.Expression) ast.Expression {
+	return &ast.UnaryExpr{Op: token.TOKEN_NOT, Expr: expr}
+}
+
+// evalNot evaluates NOT expr with an evaluator of conditions.
+func evalNot(expr ast.Expression, eval func(ast.Expression) (bool, error)) (bool, error) {
+	if negated, ok := negate(expr); ok {
+		return eval(negated)
+	}
+	result, err := eval(expr)
+	return !result && err == nil, err
 }

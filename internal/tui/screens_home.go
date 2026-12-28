@@ -148,6 +148,9 @@ func (h *HomeScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			h.menuIdx = (h.menuIdx + 1) % len(h.items)
 			return h, nil
 
+		case "q":
+			return h, tea.Quit
+
 		case "enter":
 			if h.items[h.menuIdx].ScreenID == "" {
 				// Exit

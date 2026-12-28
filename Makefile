@@ -1,4 +1,4 @@
-.PHONY: all release-local docker build build-cli build-server
+.PHONY: all release-local docker build build-cli
 
 BIN=veridicaldb
 BINARY_NAME?=$(BIN)
@@ -20,9 +20,9 @@ build:
 build-cli:
 	go build $(LDFLAGS) -o build/$(BIN) ./cmd/veridicaldb
 
-# Build the server binary
-build-server:
-	go build $(LDFLAGS) -o build/$(BIN)-server ./cmd/server
+# Note: the former separate `./cmd/server` network-server binary was retired
+# and converged into ./cmd/veridicaldb. Run the pgwire server with:
+#   veridicaldb --serve
 
 release-local:
 	@echo "Running local release script (cross-compile)..."

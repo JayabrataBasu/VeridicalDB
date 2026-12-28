@@ -182,7 +182,7 @@ func (m *Manager) Release(txID txn.TxID, resource ResourceID) error {
 	m.untrackLock(txID, resource)
 
 	// Grant locks to waiting requests
-	m.grantWaiters(entry)
+	m.grantWaiters(resource, entry)
 
 	// Cleanup empty entries
 	if len(entry.holders) == 0 && len(entry.waiters) == 0 {
@@ -206,7 +206,7 @@ func (m *Manager) ReleaseAll(txID txn.TxID) {
 		}
 
 		delete(entry.holders, txID)
-		m.grantWaiters(entry)
+		m.grantWaiters(resource, entry)
 
 		if len(entry.holders) == 0 && len(entry.waiters) == 0 {
 			delete(m.locks, resource)
@@ -236,9 +236,16 @@ func (m *Manager) canGrant(entry *lockEntry, txID txn.TxID, mode Mode) bool {
 		return true
 	}
 
-	// If we already hold the lock, we've handled that above
+	// If txID is already a holder, this request is an S->X upgrade (the
+	// only way Acquire queues a waiter while its own txID still holds the
+	// resource — see the "Upgrade not possible immediately" comment
+	// there). The upgrade can be granted once txID becomes the sole
+	// holder, regardless of which mode it currently holds; previously this
+	// unconditionally returned false, so a queued upgrade could never be
+	// granted even after every other holder released. See
+	// AUDIT_2026-10.md finding L1.
 	if _, ok := entry.holders[txID]; ok {
-		return false // Handled in caller
+		return len(entry.holders) == 1
 	}
 
 	// Shared locks can coexist with other shared locks
@@ -255,15 +262,24 @@ func (m *Manager) canGrant(entry *lockEntry, txID txn.TxID, mode Mode) bool {
 	return false
 }
 
-// grantWaiters attempts to grant locks to waiting requests.
+// grantWaiters attempts to grant locks to waiting requests on resource.
 // Caller must hold m.mu.
-func (m *Manager) grantWaiters(entry *lockEntry) {
+func (m *Manager) grantWaiters(resource ResourceID, entry *lockEntry) {
 	i := 0
 	for i < len(entry.waiters) {
 		req := entry.waiters[i]
 		if m.canGrant(entry, req.TxID, req.Mode) {
 			entry.holders[req.TxID] = req.Mode
-			m.trackLockLocked(req.TxID, ResourceID{}) // Note: resource not available here
+			// Only track this resource against the transaction's cleanup
+			// list if it isn't already tracked (an S->X upgrade keeps the
+			// same resource it was tracked under when it first acquired
+			// S). Previously this tracked a zero-value ResourceID{}
+			// instead of the real one, so ReleaseAll could never find and
+			// release a lock granted via the wait queue. See
+			// AUDIT_2026-10.md finding L2.
+			if !m.hasTrackedLockLocked(req.TxID, resource) {
+				m.trackLockLocked(req.TxID, resource)
+			}
 			req.Granted = true
 			close(req.WaitCh)
 
@@ -296,6 +312,19 @@ func (m *Manager) trackLock(txID txn.TxID, resource ResourceID) {
 // Caller must hold m.mu.
 func (m *Manager) trackLockLocked(txID txn.TxID, resource ResourceID) {
 	m.txLocks[txID] = append(m.txLocks[txID], resource)
+}
+
+// hasTrackedLockLocked reports whether resource is already in the
+// transaction's lock list (used by grantWaiters to avoid double-tracking a
+// resource on an S->X upgrade grant, since the original S acquisition
+// already tracked it). Caller must hold m.mu.
+func (m *Manager) hasTrackedLockLocked(txID txn.TxID, resource ResourceID) bool {
+	for _, r := range m.txLocks[txID] {
+		if r == resource {
+			return true
+		}
+	}
+	return false
 }
 
 // untrackLock removes a resource from the transaction's lock list.

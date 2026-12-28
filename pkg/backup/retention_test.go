@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
 )
 
 func TestDefaultRetentionPolicy(t *testing.T) {
@@ -151,5 +153,59 @@ func TestPruneResult(t *testing.T) {
 	}
 	if !result.DryRun {
 		t.Error("Expected DryRun true")
+	}
+}
+
+// Without the segments logged since it was taken, a kept backup cannot be
+// rolled forward.
+func TestPruneCommandKeepsSegmentsThatBackupsNeed(t *testing.T) {
+	dir := t.TempDir()
+	w, err := wal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	cfg := &Config{BackupDir: t.TempDir(), ArchiveDir: t.TempDir(), Compress: true}
+	mgr, err := NewManager(cfg, dir, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch, err := NewArchiver(cfg, dir, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			logInserts(t, w, 1)
+			if err := arch.ArchiveCurrentWAL(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	archive(3)
+	if _, err := mgr.CreateBaseBackup(""); err != nil {
+		t.Fatal(err)
+	}
+	archive(4)
+
+	for _, dryRun := range []bool{true, false} {
+		cmd := &PruneCommand{BackupMgr: mgr, Archiver: arch, DryRun: dryRun,
+			Policy: &RetentionPolicy{KeepBackups: 1, KeepWALForBackups: true, MinWALSegments: 1}}
+		result, err := cmd.Execute()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The third segment ends where the backup starts; it is kept to be safe.
+		if len(result.WALSegmentsToDelete) != 2 {
+			t.Errorf("dry run %v: would delete %v, want the 2 oldest", dryRun, result.WALSegmentsToDelete)
+		}
+	}
+	segments, err := arch.ListArchivedSegments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 5 {
+		t.Errorf("%d segments left, want 5", len(segments))
 	}
 }

@@ -131,18 +131,10 @@ type Manager struct {
 
 // StorageInterface defines storage operations needed by vacuum.
 type StorageInterface interface {
-	// ScanTable returns all RIDs in a table (for scanning).
-	ScanTable(table string) ([]RID, error)
 	// FetchPage reads a page into buffer.
 	FetchPage(table string, pageID uint32) ([]byte, error)
-	// WritePage writes a page buffer back.
-	WritePage(table string, pageID uint32, data []byte) error
 	// GetPageCount returns the number of pages in a table.
 	GetPageCount(table string) (int, error)
-	// FetchRaw returns raw tuple data for a RID.
-	FetchRaw(rid RID) ([]byte, error)
-	// DeleteSlot physically removes a tuple slot.
-	DeleteSlot(rid RID) error
 	// CompactPage compacts a page, removing dead tuples.
 	CompactPage(table string, pageID uint32, deadSlots []int) (bytesReclaimed int64, err error)
 }
@@ -253,8 +245,7 @@ func (m *Manager) checkAndVacuum(ctx context.Context) {
 		}
 
 		if stats.NeedsVacuum(m.config) {
-			result := m.VacuumTable(ctx, table, false)
-			m.metrics.RecordVacuum(result)
+			m.VacuumTable(ctx, table, false)
 		}
 	}
 }
@@ -279,6 +270,7 @@ func (m *Manager) VacuumTable(ctx context.Context, table string, full bool) *Vac
 	err := worker.Run(ctx, result)
 	result.Error = err
 	result.EndTime = time.Now()
+	m.metrics.RecordVacuum(result)
 
 	return result
 }
@@ -297,7 +289,6 @@ func (m *Manager) VacuumAll(ctx context.Context, full bool) []*VacuumResult {
 
 		result := m.VacuumTable(ctx, table, full)
 		results = append(results, result)
-		m.metrics.RecordVacuum(result)
 	}
 
 	return results

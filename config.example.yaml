@@ -4,20 +4,23 @@
 # the common scalars (e.g. VERIDICAL_SERVER_PORT, VERIDICAL_LOG_LEVEL).
 
 server:
-  host: 127.0.0.1
+  host: 127.0.0.1             # address for pgwire and the observability server;
+                               # 0.0.0.0 accepts connections from other machines
   port: 5432                 # PostgreSQL wire protocol
   observability_port: 8081   # /metrics, /health, /debug/pprof
   max_connections: 100       # 0 = unlimited
-  read_timeout_sec: 30
-  write_timeout_sec: 30
+  read_timeout_sec: 30        # to log in, and to finish sending a message that
+                               # was begun; idle clients are not disconnected
+  write_timeout_sec: 30       # for a client that does not read its results
 
 storage:
   data_dir: ./data
   page_size: 8192            # power of two, 4096-65536
-  buffer_pool_mb: 128
-  wal_dir: ""                # empty => <data_dir>/wal
-  wal_buffer_kb: 64
-  checkpoint_sec: 300
+  buffer_pool_mb: 128         # memory for cached pages
+  wal_buffer_kb: 64           # log records held in memory before being written;
+                               # a commit always writes and syncs them
+  checkpoint_sec: 300         # time between checkpoints
+  # wal_dir is ignored: the log is always in data_dir
 
 logging:
   level: info                # debug, info, warn, error

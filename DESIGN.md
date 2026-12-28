@@ -89,490 +89,74 @@ VeridicalDB is a modern, embeddable database engine written in Go. It aims to pr
 3. **Parser:** Builds AST (Abstract Syntax Tree) from tokens
 4. **Planner:** (Optional) Optimizes query, chooses indexes
 5. **Executor:** Executes AST against storage via TableManager
-6. **Storage:** Reads/writes rows, manages pages
-7. **WAL:** Logs changes for durability before commit
-8. **Result:** Returns rows/message to caller
-
----
-
-## Completed Features
-
-### ✅ SQL Parser & Lexer (`pkg/sql/token`, `pkg/sql/lex`, `pkg/sql/parse`)
-
-A hand-written recursive descent parser supporting:
-
-| Statement | Syntax | Status |
-|-----------|--------|--------|
-| CREATE TABLE | `CREATE TABLE name (col TYPE [NOT NULL] [PRIMARY KEY], ...)` | ✅ Works |
-| DROP TABLE | `DROP TABLE name` | ✅ Works |
-| INSERT | `INSERT INTO table [(cols)] VALUES (...)` | ✅ Works |
-| SELECT | `SELECT cols FROM table [WHERE condition]` | ✅ Works |
-| UPDATE | `UPDATE table SET col=val [WHERE condition]` | ✅ Works |
-| DELETE | `DELETE FROM table [WHERE condition]` | ✅ Works |
-| CREATE INDEX | `CREATE [UNIQUE] INDEX name ON table (cols)` | ✅ Works |
-| DROP INDEX | `DROP INDEX name` | ✅ Works |
-| BEGIN | `BEGIN` | ✅ Works |
-| COMMIT | `COMMIT` | ✅ Works |
-| ROLLBACK | `ROLLBACK` | ✅ Works |
-
-**Supported Data Types:**
-- `INT` / `INTEGER` / `INT32` → 32-bit integer
-- `BIGINT` / `INT64` → 64-bit integer
-- `TEXT` / `STRING` / `VARCHAR` → Variable-length string
-- `BOOL` / `BOOLEAN` → Boolean
-- `TIMESTAMP` / `DATETIME` → Date/time
-
-**Supported WHERE Operators:**
-- Comparison: `=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`
-- Logical: `AND`, `OR`, `NOT`
-- Literals: integers, strings (single quotes), `TRUE`, `FALSE`, `NULL`
-
-### ✅ Storage Engine (`pkg/storage/`)
-
-**Row-Based Storage (`storage.go`):**
-- Page-based storage (configurable page size, default 4KB)
-- Slotted page format for variable-length rows
-- Row encoding/decoding with null bitmap
-- Table-level file management
-
-**Columnar Storage (`columnar.go`):**
-- Column-oriented storage for analytics workloads
-- Separate files per column
-- Efficient for column scans and aggregations
-- Created via `CREATE TABLE ... WITH STORAGE = COLUMN`
-
-### ✅ Catalog & Schema (`pkg/catalog/`)
-
-- **Catalog** (`catalog.go`): Persists table metadata to JSON, tracks table IDs
-- **TableManager** (`table_manager.go`): High-level CRUD operations on tables
-- **MVCCTableManager** (`mvcc_table_manager.go`): MVCC-aware table operations
-- **Schema** (`types.go`): Column definitions, type validation
-- **Encoding** (`encoding.go`): Row serialization with null bitmap
-
-### ✅ B-Tree Indexes (`pkg/btree/`)
-
-- In-memory B-tree implementation
-- Supports single and composite keys
-- Key encoding for proper sort order (integers, strings)
-- `IndexManager` for managing multiple indexes per table
-- Unique index support
-- Persistence to disk (JSON-based for simplicity)
-
-### ✅ MVCC & Transactions (`pkg/txn/`)
-
-- **Transaction Manager**: Assigns transaction IDs, tracks active transactions
-- **MVCC Rows**: Each row has `CreatedBy`, `DeletedBy` transaction IDs
-- **Snapshot Isolation**: Transactions see consistent snapshot at start time
-- **Visibility Rules**: Proper MVCC visibility checking for reads
-- **Autocommit Mode**: Single statements auto-commit by default
-
-### ✅ Lock Manager (`pkg/lock/`)
-
-- Row-level locking (shared/exclusive modes)
-- Lock acquisition with timeout
-- Deadlock prevention via timeout (no detection yet)
-- Lock release on transaction end
-
-### ✅ Write-Ahead Log (`pkg/wal/`)
-
-- Append-only log file
-- Log records for INSERT, UPDATE, DELETE
-- Sync-on-commit for durability
-- Log sequence numbers (LSN) for ordering
-- Basic recovery scanning
-
-### ✅ Query Planner (`pkg/sql/planner`)
-
-- Index selection for WHERE clauses
-- Simple cost-based decisions
-- Falls back to table scan when no index available
-
-### ✅ Session Management (`pkg/sql/exec` — `session.go`)
-
-- Per-connection session state
-- Transaction lifecycle management
-- Optional lock manager integration
-- Optional index manager integration
-
-### ✅ CLI & REPL (`internal/cli/`, `cmd/veridicaldb/`)
-
-- Interactive SQL shell with readline support
-- Command history (persisted to `~/.veridicaldb_history`)
-- Tab completion for SQL keywords
-- Backslash commands: `\dt`, `\d table`, `\status`, `\config`, `\q`
-- Multi-line statement support (continues until `;`)
-- Pretty-printed table output
-
-### ✅ Configuration (`pkg/config/`)
-
-- One config schema for every entry point (server, CLI, TUI). YAML or JSON file,
-  layered over built-in defaults, then `VERIDICAL_*` environment overrides.
-- Sections: `server`, `storage`, `logging`, `pgwire` (TLS/mTLS), `backup`,
-  `sharding`. Derived paths (`wal_dir`, `backup_dir`, `archive_dir`) default to
-  sub-directories of `data_dir`.
-- `config.example.yaml` is the annotated reference.
-- `pkg/config` also owns data-directory init/validation (`InitDataDir`,
-  `ValidateDataDir`, `CreateDefaultConfig`).
-
-_(P3 merged the former `internal/config` — which used viper — into this package;
-the viper dependency was dropped.)_
-
-### ✅ Logging (`pkg/log/`)
-
-- One hand-rolled structured logger. `NewFromConfig(level, format, output)`,
-  `NewNop()`, `Info/Warn/Error/Debug(msg, ...any)`, `With`, package-level
-  `SetDefault`/`Default`.
-- Text or JSON, level-filtered, writes to stdout/stderr/file.
-
-_(P3 removed `internal/logger`, a zap wrapper — the **zap dependency was
-dropped** along with viper.)_
-
-### ✅ Version metadata (`internal/build/`)
-
-- Single source of truth for the version string
-- Overridable at link time via `-ldflags -X .../internal/build.Version=...`
-  (wired into the `Makefile` and `scripts/release.sh`)
-
-### ✅ Observability (`pkg/observability/`)
-
-- System catalog queries
-- Active transaction listing
-- Lock information retrieval
-- Basic server status
-
-### ✅ PostgreSQL Wire Protocol (`pkg/pgwire/`)
-
-- Startup handshake, `SSLRequest`, MD5 password authentication
-- Simple query protocol and extended query protocol (Parse/Bind/Describe/Execute)
-- Prepared statements and portals
-- TLS / mutual-TLS connections
-- Connect with `psql -h localhost -p 5433`
-
-Sessions come from `engine.DB.NewSession` (see `pkg/engine`), so the wire
-protocol has the same capabilities as the REPL and TUI: secondary indexes,
-triggers, stored procedures, full-text search, and multi-database. Because
-multi-database support is wired in, a wire client must `CREATE DATABASE` /
-`USE` before issuing DDL, exactly as in the REPL. `TestWireProtocolFeatureMatrix`
-in `pkg/pgwire` enforces this.
-
-_(The earlier `pkg/net` TCP-framework package was removed; `pkg/pgwire`
-superseded it.)_
-
-### ✅ Sharding (`pkg/shard/`)
-
-- Hash-based sharding (FNV) with uniform hash-range assignment
-- Coordinator that routes and scatters queries and gathers results
-- Two-phase commit lifecycle across shard nodes
-
----
-
-## Package Reference
-
-| Package | Purpose | Key Files |
-|---------|---------|-----------|
-| `cmd/veridicaldb` | CLI / REPL / TUI entry point | `main.go` |
-| `cmd/server` | Standalone pgwire server | `main.go` |
-| `internal/build` | Version / build metadata (ldflags target) | `build.go` |
-| `internal/cli` | REPL implementation | `repl.go`, `sharding.go` |
-| `internal/tui` | Bubble Tea TUI (app, screens, components, theme) | `app.go`, `screens/`, `components/` |
-| `pkg/auth` | Users, bcrypt password hashing, privileges | `auth.go` |
-| `pkg/backup` | Base backups, WAL archiving, PITR restore, S3 | `backup.go`, `restore.go`, `s3.go` |
-| `pkg/btree` | B+ tree index implementation | `btree.go`, `index.go`, `operations.go` |
-| `pkg/catalog` | Schema and table metadata; MVCC table manager | `catalog.go`, `table_manager.go`, `mvcc_table_manager.go` |
-| `pkg/config` | The single config schema + data-dir init/validation | `config.go`, `datadir.go` |
-| `pkg/engine` | Assembles the database (`Open`) and hands out fully-wired sessions (`NewSession`) | `engine.go` |
-| `pkg/fts` | Full-text search: analyzer, Porter stemmer, inverted index | `analyzer.go`, `index.go`, `manager.go` |
-| `pkg/lock` | Lock manager with timeout/deadlock detection | `lock.go` |
-| `pkg/log` | The single structured logger | `log.go` |
-| `pkg/observability` | System catalog, Prometheus metrics, health | `system_catalog.go` |
-| `pkg/pgwire` | PostgreSQL wire protocol server | `server.go`, `protocol.go` |
-| `pkg/shard` | Hash-based sharding, coordinator, 2PC | `coordinator.go`, `shard.go`, `node.go` |
-| `pkg/sql/token` | SQL token types, keyword table | `token.go` |
-| `pkg/sql/lex` | SQL lexer (produces `token.Token`s) | `lexer.go` |
-| `pkg/sql/ast` | SQL abstract syntax tree — every node type + the `Statement`/`Expression` interfaces | `ast.go` |
-| `pkg/sql/parse` | Recursive-descent parser (`NewParser`, `Parse`) | `parser.go` |
-| `pkg/sql/planner` | Cost-based query planner, `ExecutionPlan`, index-key encoding | `planner.go` |
-| `pkg/sql/exec` | The SQL execution engine: MVCC executor, `Session`, PL/pgSQL interpreter, constraint checks, query cache, information_schema, and the shared `exec_*.go` operators | `mvcc_executor.go`, `session.go`, `pl_interpreter.go`, `exec_*.go` |
-| `pkg/stats` | Table statistics for the cost model | `stats.go` |
-| `pkg/storage` | Heap + columnar storage engines, buffer pool, pager | `storage.go`, `columnar.go`, `buffer_pool.go` |
-| `pkg/txn` | Transaction manager, MVCC snapshots, visibility | `txn.go`, `visibility.go` |
-| `pkg/vacuum` | Dead-tuple cleanup, auto-vacuum worker | `vacuum.go`, `worker.go` |
-| `pkg/wal` | Write-ahead log, checkpoints, ARIES recovery | `wal.go`, `recovery.go`, `checkpoint.go` |
-
-> **Note:** the pre-MVCC `executor.go` was deleted in P2 — `Session` over
-> `MVCCExecutor` is the single SQL engine. Its reusable helpers now live in
-> `exec_*.go` files (`exec_result.go`, `exec_values.go`, `exec_functions.go`,
-> `exec_window.go`, `exec_grouping_sets.go`, `exec_cte.go`, `exec_combined.go`, …).
-> P4 is done: `pkg/sql` is fully decomposed into `token`, `lex`, `ast`, `parse`,
-> `planner`, and `exec` (the executor + `Session` + PL/pgSQL + helpers). There is
-> no longer a top-level `pkg/sql` package — `pkg/sql/` is a namespace directory.
-
----
-
-## How to Build & Run
-
-### Prerequisites
-
-- Go 1.23 or later
-- Git
-
-### Build from Source
-
-```bash
-# Clone the repository
-git clone https://github.com/JayabrataBasu/VeridicalDB.git
-cd VeridicalDB
-
-# Build the binary
-go build -o veridicaldb ./cmd/veridicaldb
-
-# Initialize a new database
-./veridicaldb init
-
-# Start the REPL
-./veridicaldb
-```
-
-### Run Tests
-
-```bash
-# Run all tests
-go test ./...
-
-# Run tests with verbose output
-go test -v ./...
-
-# Run tests for a specific package
-go test -v ./pkg/sql/...
-
-# Run with race detection
-go test -race ./...
-```
-
-### Build Release Artifacts
-
-```bash
-# Build for all platforms (Linux, Windows, macOS)
-./scripts/release.sh v0.1.0-beta
-
-# Output in build/release/
-ls build/release/
-# veridicaldb-linux.tar.gz
-# veridicaldb-windows.zip
-# veridicaldb-mac-silicon.tar.gz
-# SHA256SUMS
-```
-
----
-
-## Feature Roadmap
-
-### Phase 1: SQL Completeness (Priority: HIGH)
-
-These features are essential for basic SQL usability.
-
-| Feature | Difficulty | Description | Files to Modify |
-|---------|------------|-------------|-----------------|
-| **ORDER BY** | Medium | Sort query results | `pkg/sql/parse/parser.go`, `pkg/sql/exec/mvcc_executor.go`, `pkg/sql/ast/ast.go` |
-| **LIMIT/OFFSET** | Easy | Pagination | Same as ORDER BY |
-| **COUNT/SUM/AVG/MIN/MAX** | Medium | Aggregate functions | Parser + new aggregate evaluation in executor |
-| **GROUP BY** | Medium | Grouping for aggregates | Parser + executor grouping logic |
-| **HAVING** | Easy | Filter on aggregates | Same as GROUP BY |
-| **DISTINCT** | Easy | Eliminate duplicates | Executor deduplication |
-| **INNER JOIN** | Hard | Join two tables | Parser + new join executor |
-| **LEFT/RIGHT JOIN** | Hard | Outer joins | Extension of INNER JOIN |
-| **Subqueries** | Hard | Nested SELECT | Parser recursion + executor nesting |
-
-**Implementation Notes:**
-- Start with ORDER BY + LIMIT as they're the most requested
-- Aggregates require a new evaluation phase after scanning
-- JOINs need careful memory management for large tables
-
-### Phase 2: Data Integrity (Priority: HIGH)
-
-These ensure data correctness and consistency.
-
-| Feature | Difficulty | Description | Files to Modify |
-|---------|------------|-------------|-----------------|
-| **PRIMARY KEY enforcement** | Medium | Auto-create unique index, enforce on INSERT | `pkg/catalog/catalog.go`, `pkg/sql/exec/mvcc_constraints.go` |
-| **UNIQUE constraints** | Medium | Candidate keys | Similar to PRIMARY KEY |
-| **FOREIGN KEY** | Hard | Referential integrity | Parser + catalog + executor checks |
-| **CHECK constraints** | Medium | Boolean conditions | Parser + executor validation |
-| **DEFAULT values** | Easy | Default on INSERT | Parser + executor |
-| **AUTO_INCREMENT** | Medium | Auto-generated IDs | Catalog + executor |
-
-**Implementation Notes:**
-- PRIMARY KEY: Store in `TableMeta`, auto-create index in `CreateTable`, check in `executeInsert`
-- FOREIGN KEY: New `ForeignKey` struct in catalog, check referenced row exists on INSERT, handle ON DELETE/UPDATE
-
-### Phase 3: Query Power (Priority: MEDIUM)
-
-Advanced query capabilities.
-
-| Feature | Difficulty | Description |
-|---------|------------|-------------|
-| **IN / NOT IN** | Easy | Set membership |
-| **BETWEEN** | Easy | Range check |
-| **LIKE / ILIKE** | Medium | Pattern matching |
-| **CASE WHEN** | Medium | Conditional expressions |
-| **COALESCE / NULLIF** | Easy | NULL handling |
-| **String functions** | Medium | CONCAT, SUBSTR, LENGTH, UPPER, LOWER |
-| **Date functions** | Medium | NOW, DATE_ADD, EXTRACT |
-| **Arithmetic in expressions** | Easy | +, -, *, / in SELECT |
-| **Column aliases (AS)** | Easy | `SELECT col AS name` |
-| **Table aliases** | Easy | `SELECT t.col FROM table t` |
-
-### Phase 4: DDL & Schema (Priority: MEDIUM)
-
-Schema modification capabilities.
-
-| Feature | Difficulty | Description |
-|---------|------------|-------------|
-| **ALTER TABLE ADD COLUMN** | Medium | Add new columns |
-| **ALTER TABLE DROP COLUMN** | Medium | Remove columns |
-| **ALTER TABLE RENAME** | Easy | Rename table |
-| **TRUNCATE TABLE** | Easy | Fast table clear |
-| **CREATE VIEW** | Medium | Virtual tables |
-| **SHOW TABLES** | Easy | List tables (SQL syntax) |
-| **SHOW CREATE TABLE** | Easy | Show DDL |
-| **Information schema** | Medium | SQL-standard metadata |
-
-### Phase 5: Production Readiness (Priority: HIGH)
-
-Required for real deployments.
-
-| Feature | Difficulty | Description |
-|---------|------------|-------------|
-| **Crash recovery** | Hard | Replay WAL on startup |
-| **Checkpointing** | Medium | Compact WAL periodically |
-| **PostgreSQL wire protocol** | Hard | Compatible with psql, drivers |
-| **Authentication** | Medium | Username/password |
-| **TLS/SSL** | Medium | Encrypted connections |
-| **Connection pooling** | Medium | Efficient connection reuse |
-| **Prepared statements** | Medium | Parameterized queries |
-| **EXPLAIN** | Medium | Query plan visualization |
-
-### Phase 6: Advanced Features (Priority: LOW)
-
-Nice-to-have for competitive advantage.
-
-| Feature | Difficulty | Description |
-|---------|------------|-------------|
-| **Window functions** | Hard | ROW_NUMBER, RANK, LAG, LEAD |
-| **CTEs (WITH clause)** | Hard | Common table expressions |
-| **UNION/INTERSECT/EXCEPT** | Medium | Set operations |
-| **Full-text search** | Hard | Inverted indexes, MATCH |
-| **JSON data type** | Hard | JSON storage and queries |
-| **Partitioning** | Hard | Range/hash partitions |
-| **Replication** | Very Hard | Primary-replica sync |
-| **Distributed queries** | Very Hard | Cross-shard queries |
-
----
-
-## Implementation Guidelines
-
-### Adding a New SQL Statement
-
-1. **Add tokens** to `pkg/sql/token/token.go` if new keywords needed
-2. **Add AST node** to `pkg/sql/ast/ast.go`:
-   ```go
-   type NewStmt struct {
-       Field1 string
-       Field2 Expression
-   }
-   func (s *NewStmt) statementNode() {}
-   ```
-3. **Add parser method** to `pkg/sql/parse/parser.go`:
-   ```go
-   func (p *Parser) parseNew() (*NewStmt, error) {
-       // Parse syntax
-   }
-   ```
-4. **Add to Parse()** switch in `pkg/sql/parse/parser.go`
-5. **Add executor method** to `pkg/sql/exec/mvcc_executor.go`:
-   ```go
-   func (e *MVCCExecutor) executeNew(stmt *ast.NewStmt) (*Result, error) {
-       // Execute logic
-   }
-   ```
-6. **Add to Execute()** switch in `pkg/sql/exec/mvcc_executor.go`
-7. **Write tests** in `pkg/sql/exec/sql_test.go`
-
-### Adding a New Data Type
-
-1. Add constant to `pkg/catalog/types.go`:
-   ```go
-   const TypeNewType DataType = ...
-   ```
-2. Update `String()` and `ParseDataType()` in `types.go`
-3. Update `IsFixedWidth()` and `FixedWidth()` if applicable
-4. Add to `Value` struct and create `NewXxx()` constructor
-5. Update `EncodeRow()` and `DecodeRow()` in `encoding.go`
-6. Update lexer if new literal syntax needed
-
-### Code Style
-
-- Use `go fmt` for formatting
-- Run `go vet` before committing
-- Keep functions under 50 lines when possible
-- Write table-driven tests
-- Document exported functions
-- Use meaningful variable names
-
----
-
-## Testing
-
-### Test Structure
-
-Each package has `*_test.go` files with:
-- Unit tests for individual functions
-- Integration tests for combined functionality
-- Table-driven tests for multiple cases
-
-### Running Specific Tests
-
-```bash
-# Run a specific test
-go test -v -run TestCreateTable ./pkg/sql/
-
-# Run tests matching pattern
-go test -v -run ".*Insert.*" ./pkg/sql/
-
-# Run with coverage
-go test -coverprofile=coverage.out ./...
-go tool cover -html=coverage.out
-```
-
-### Test Database Setup
-
-Tests use temporary directories:
-```go
-dir := t.TempDir()
-tm, _ := catalog.NewTableManager(dir, 4096)
-// ... test code
-// Cleanup automatic via t.TempDir()
-```
-
----
-
-## Known Issues & Technical Debt
-
-### Current Limitations
-
-1. **Single-threaded executor** - No parallel query execution
-2. **Snapshot isolation only** - No `SET TRANSACTION ISOLATION LEVEL`; the
-   Read Committed / Repeatable Read / Serializable modes are not selectable
-3. **Catalog metadata is JSON** - `catalog.json`, `indexes.json`, per-database
-   `meta.json`, and the trigger / procedure catalogs. Writes now go through
-   `storage.WriteFileAtomic` (temp file + fsync + rename + dir fsync), so a crash
-   mid-DDL leaves the old file intact — never a torn one. `pkg/auth/users.json`
-   and the FTS index are not yet on the atomic path.
-4. **Limited error messages** - Some errors lack context
-5. **BEGIN records are not written** - `Session` opens transactions through the
-   raw `txn.Manager`, so the WAL has COMMIT/ABORT records (via `wal.TxnLogger`)
-   but no matching BEGIN records. Recovery does not require them, but the undo
-   chain for a transaction starts at its first data write rather than a BEGIN.
+6. **`storage.wal_dir` is ignored** - The WAL is always `<data_dir>/wal.log`.
+   The backup and WAL commands use the same location, so they agree with the
+   engine, but the setting itself has no effect; a warning says so at startup.
+7. **Misspelt config keys are ignored silently** - Only values are validated.
+   `buffer_pool_mb`, `wal_buffer_kb` and `checkpoint_sec` are applied.
+8. **The WAL is one file, truncated at checkpoints** - A checkpoint flushes
+   pages, saves the transaction statuses in `txn_status`, and drops the log
+   before it. A long transaction does not hold this back. Once `wal archive` has
+   been run, the log is kept until archived: if archiving stops, it grows. Delete
+   `wal_archive.json` to give up archiving. Columnar tables are not WAL-logged.
+9. **Sharding is half-wired** - `internal/cli.SetupShardCoordinator` (wired
+   into `--serve` and `--tui`) dials out to shard-node addresses via
+   `shard.NewShardClient`, but the server side, `pkg/shard.ShardNode` (a
+   real TCP listener implementing the protocol `ShardClient` expects), has
+   zero callers outside its own test file — nothing in `cmd/veridicaldb`
+   ever starts one. Setting `sharding.enabled: true` today configures a
+   coordinator that can never successfully connect to anything.
+10. **Privileges** - Every table a statement reads needs SELECT, including those
+    in joins, subqueries, CTEs, `UPDATE ... FROM` and MERGE sources; every table
+    it writes needs the matching privilege. ALTER/DROP TABLE, indexes, VACUUM
+    and ANALYZE need the table's owner or a superuser. Tables created before
+    owners were recorded have none, so only a superuser can alter them.
+    `UPDATE`/`DELETE` do not require SELECT on their own target.
+11. **Background backup/WAL jobs swallow all errors silently** -
+    `backup.Archiver`'s `archiveLoop` and `wal.Checkpointer`'s background
+    loop both discard the error from their periodic operation
+    (`_ = a.ArchiveCurrentWAL()`, `_ = c.Checkpoint() // Ignore errors in
+    background`) with no logger and no metrics hook. If archiving starts
+    failing (disk full, bad `archive_command`), PITR silently breaks with
+    zero observability.
+12. **Backup retention is manual-only** - `backup.RetentionManager` (a
+    background loop with `Start`/`Stop`) has zero callers in production;
+    only the one-shot `veridicaldb backup prune` CLI command is wired up.
+    `backup.retention_days` in config reads as if the server self-prunes;
+    it does not, unless an operator crons the CLI command themselves. The
+    Prometheus backup metrics documented in `OPERATIONS.md`
+    (`veridicaldb_backup_last_timestamp_seconds` etc., from
+    `pkg/backup/metrics.go`) are likewise never fed into the live
+    `/metrics` endpoint — nothing calls `SystemCatalog.AddMetricsProvider`
+    with a `backup.Metrics` instance.
+13. **Dead/unreachable code left over from prior work** - the fully
+    implemented `backup.S3Archiver` has no config fields to enable it from
+    `veridicaldb.yaml` (programmatic Go use only, see `OPERATIONS.md`);
+    `vacuum.NewCatalogAdapter` (consults real catalog stats) is unused —
+    every real call site uses `NewSimpleCatalogAdapter` (rescans storage)
+    instead; `SystemCatalog.GetIndexes()` always returns `nil` by design
+    ("placeholder returns empty until IndexManager integration is added"),
+    sitting next to working `GetTables`/`GetColumns`; and a `NULLS
+    FIRST/LAST` branch in `pkg/sql/parse/parser.go` checks a token
+    condition that can never be true (no `TOKEN_NULLS` exists), so it reads
+    as partial support that was never real.
+
+### Limits found in the 2026-12 review
+
+- Views exist only in the session that created them.
+- FLOAT is the only type for decimals. DECIMAL and NUMERIC are refused, because
+  exact decimals are not implemented.
+- SERIALIZABLE and READ ONLY transactions and SAVEPOINT are refused.
+- Several statements sent in one pgwire message each run in their own
+  transaction; PostgreSQL would run them in one.
+- Point-in-time recovery cannot cross a CREATE/DROP/ALTER TABLE; take a backup
+  after changing the schema. Views, users, indexes and procedures come from the
+  base backup.
+- An online backup is retried while tables change, and gives up after 5 attempts.
+- After a failed write to the log (a full disk, say) nothing more is written until
+  a restart, which recovers what had been committed.
+- Data directories from before transactions were logged do not tell which rows
+  were committed. The first start treats all of them as committed.
 
 ### Structural Debt & Remediation Plan
 

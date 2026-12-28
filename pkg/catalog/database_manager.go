@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -95,6 +97,20 @@ func (dm *DatabaseManager) save() error {
 	return storage.WriteFileAtomic(dm.databasesPath(), data, 0o644)
 }
 
+// reservedNames are directories the instance keeps its own files in. A database
+// of that name would share the directory, and dropping it would delete them.
+var reservedNames = []string{"tables", "indexes", "wal", "fts", "temp", "backups"}
+
+func checkDatabaseName(name string) error {
+	if slices.ContainsFunc(reservedNames, func(r string) bool { return strings.EqualFold(r, name) }) {
+		return fmt.Errorf("database name %q is reserved", name)
+	}
+	if name == "" || strings.ContainsAny(name, "./\\\x00") {
+		return fmt.Errorf("invalid database name %q", name)
+	}
+	return nil
+}
+
 // CreateDatabase creates a new database with the given name.
 func (dm *DatabaseManager) CreateDatabase(name, owner string) (*DatabaseInfo, error) {
 	dm.mu.Lock()
@@ -103,6 +119,10 @@ func (dm *DatabaseManager) CreateDatabase(name, owner string) (*DatabaseInfo, er
 	// Check if already exists
 	if _, exists := dm.databases[name]; exists {
 		return nil, fmt.Errorf("database %q already exists", name)
+	}
+
+	if err := checkDatabaseName(name); err != nil {
+		return nil, err
 	}
 
 	// Create database directory structure
@@ -193,6 +213,9 @@ func (dm *DatabaseManager) DropDatabase(name string, ifExists bool) error {
 	}
 
 	// Remove database directory
+	if checkDatabaseName(name) != nil {
+		return nil // created before names were checked; the files are not its own
+	}
 	if err := os.RemoveAll(dbPath); err != nil {
 		return fmt.Errorf("remove database directory: %w", err)
 	}
@@ -221,6 +244,7 @@ func (dm *DatabaseManager) ListDatabases() []string {
 	for name := range dm.databases {
 		names = append(names, name)
 	}
+	slices.Sort(names)
 	return names
 }
 

@@ -439,8 +439,10 @@ func TestPlanner_RuleBased_Fallback(t *testing.T) {
 	// In rule-based mode, with useStats=false, we return the first candidate plan
 	// which is TableScan (generated first), not necessarily IndexScan
 	// This is expected behavior - the rule-based fallback just uses first plan
+	// See AUDIT_2026-10.md finding T2: this assertion was a t.Logf and could
+	// never fail regardless of what the fallback actually produced.
 	if plan.Type != PlanTableScan {
-		t.Logf("Note: Got plan type %v (expected TableScan in rule-based fallback)", plan.Type)
+		t.Errorf("expected TableScan in rule-based fallback, got %v", plan.Type)
 	}
 
 	t.Logf("Rule-based plan: %s", plan.Explain())

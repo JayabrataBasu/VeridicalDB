@@ -534,3 +534,26 @@ func generateTestCertificate(t *testing.T) (certPEM, keyPEM []byte) {
 
 	return certPEM, keyPEM
 }
+
+func TestLoadFileMustExist(t *testing.T) {
+	if _, err := LoadFile("/nonexistent/config.yaml"); err == nil {
+		t.Error("a config file that does not exist was accepted")
+	}
+	if _, err := LoadFile(""); err != nil {
+		t.Errorf("without a config file: %v", err)
+	}
+}
+
+func TestUnusedSettings(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := cfg.Unused(); len(u) != 0 {
+		t.Errorf("defaults: %v", u)
+	}
+	cfg.Storage.WalDir = "/elsewhere"
+	if u := cfg.Unused(); len(u) != 1 {
+		t.Errorf("wal_dir: %v", u)
+	}
+}

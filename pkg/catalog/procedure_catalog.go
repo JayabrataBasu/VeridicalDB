@@ -3,8 +3,11 @@ package catalog
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
@@ -65,7 +68,8 @@ type ProcParamMeta struct {
 // ProcedureMeta holds metadata for a stored procedure or function.
 type ProcedureMeta struct {
 	Name       string          `json:"name"`
-	Type       ProcedureType   `json:"type"` // PROCEDURE or FUNCTION
+	Database   string          `json:"database,omitempty"` // empty: visible from every database
+	Type       ProcedureType   `json:"type"`               // PROCEDURE or FUNCTION
 	Params     []ProcParamMeta `json:"params"`
 	ReturnType DataType        `json:"return_type,omitempty"` // only for functions
 	Language   string          `json:"language"`              // e.g., "plpgsql", "sql"
@@ -74,21 +78,66 @@ type ProcedureMeta struct {
 	CreatedAt  int64           `json:"created_at"`
 }
 
-// ProcedureCatalog manages stored procedure and function metadata.
+// ProcedureCatalog manages stored procedure and function metadata. Like Catalog,
+// it resolves names in one database first, then among those that belong to none.
 type ProcedureCatalog struct {
+	*procedureState
+	database string
+}
+
+type procedureState struct {
 	mu         sync.RWMutex
 	dataDir    string
-	procedures map[string]*ProcedureMeta // name -> procedure
-	functions  map[string]*ProcedureMeta // name -> function
+	procedures map[string]*ProcedureMeta // qualified name -> procedure
+	functions  map[string]*ProcedureMeta // qualified name -> function
+}
+
+// ForDatabase returns a view of the same catalog that resolves names in another
+// database.
+func (pc *ProcedureCatalog) ForDatabase(database string) *ProcedureCatalog {
+	return &ProcedureCatalog{procedureState: pc.procedureState, database: database}
+}
+
+// DropDatabase removes the procedures and functions that belong to a database.
+func (pc *ProcedureCatalog) DropDatabase(database string) error {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	inDatabase := func(_ string, p *ProcedureMeta) bool { return p.Database == database }
+	maps.DeleteFunc(pc.procedures, inDatabase)
+	maps.DeleteFunc(pc.functions, inDatabase)
+	return pc.save()
+}
+
+// find resolves a name in procedures or functions. The caller holds the lock.
+func (pc *ProcedureCatalog) find(in map[string]*ProcedureMeta, name string) (*ProcedureMeta, bool) {
+	if p, ok := in[Qualify(pc.database, name)]; ok {
+		return p, true
+	}
+	p, ok := in[name]
+	return p, ok && p.Database == ""
+}
+
+// list returns the visible entries, ordered by name.
+func (pc *ProcedureCatalog) list(in map[string]*ProcedureMeta) []*ProcedureMeta {
+	pc.mu.RLock()
+	defer pc.mu.RUnlock()
+	result := make([]*ProcedureMeta, 0, len(in))
+	for _, p := range in {
+		if p.Database == "" || p.Database == pc.database {
+			result = append(result, p)
+		}
+	}
+	slices.SortFunc(result, func(a, b *ProcedureMeta) int { return strings.Compare(a.Name, b.Name) })
+	return result
 }
 
 // NewProcedureCatalog creates or loads a procedure catalog from dataDir.
 func NewProcedureCatalog(dataDir string) (*ProcedureCatalog, error) {
-	pc := &ProcedureCatalog{
+	pc := &ProcedureCatalog{procedureState: &procedureState{
 		dataDir:    dataDir,
 		procedures: make(map[string]*ProcedureMeta),
 		functions:  make(map[string]*ProcedureMeta),
-	}
+	}}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -116,10 +165,10 @@ func (pc *ProcedureCatalog) load() error {
 		return err
 	}
 	for _, p := range state.Procedures {
-		pc.procedures[p.Name] = p
+		pc.procedures[Qualify(p.Database, p.Name)] = p
 	}
 	for _, f := range state.Functions {
-		pc.functions[f.Name] = f
+		pc.functions[Qualify(f.Database, f.Name)] = f
 	}
 	return nil
 }
@@ -148,12 +197,13 @@ func (pc *ProcedureCatalog) CreateProcedure(meta *ProcedureMeta) error {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	if _, exists := pc.procedures[meta.Name]; exists {
+	if _, exists := pc.find(pc.procedures, meta.Name); exists {
 		return fmt.Errorf("procedure %q already exists", meta.Name)
 	}
 
 	meta.Type = ProcTypeProcedure
-	pc.procedures[meta.Name] = meta
+	meta.Database = pc.database
+	pc.procedures[Qualify(meta.Database, meta.Name)] = meta
 	return pc.save()
 }
 
@@ -163,7 +213,8 @@ func (pc *ProcedureCatalog) CreateOrReplaceProcedure(meta *ProcedureMeta) error 
 	defer pc.mu.Unlock()
 
 	meta.Type = ProcTypeProcedure
-	pc.procedures[meta.Name] = meta
+	meta.Database = pc.database
+	pc.procedures[Qualify(meta.Database, meta.Name)] = meta
 	return pc.save()
 }
 
@@ -172,12 +223,13 @@ func (pc *ProcedureCatalog) CreateFunction(meta *ProcedureMeta) error {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	if _, exists := pc.functions[meta.Name]; exists {
+	if _, exists := pc.find(pc.functions, meta.Name); exists {
 		return fmt.Errorf("function %q already exists", meta.Name)
 	}
 
 	meta.Type = ProcTypeFunction
-	pc.functions[meta.Name] = meta
+	meta.Database = pc.database
+	pc.functions[Qualify(meta.Database, meta.Name)] = meta
 	return pc.save()
 }
 
@@ -187,7 +239,8 @@ func (pc *ProcedureCatalog) CreateOrReplaceFunction(meta *ProcedureMeta) error {
 	defer pc.mu.Unlock()
 
 	meta.Type = ProcTypeFunction
-	pc.functions[meta.Name] = meta
+	meta.Database = pc.database
+	pc.functions[Qualify(meta.Database, meta.Name)] = meta
 	return pc.save()
 }
 
@@ -195,16 +248,14 @@ func (pc *ProcedureCatalog) CreateOrReplaceFunction(meta *ProcedureMeta) error {
 func (pc *ProcedureCatalog) GetProcedure(name string) (*ProcedureMeta, bool) {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	p, ok := pc.procedures[name]
-	return p, ok
+	return pc.find(pc.procedures, name)
 }
 
 // GetFunction retrieves a stored function by name.
 func (pc *ProcedureCatalog) GetFunction(name string) (*ProcedureMeta, bool) {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	f, ok := pc.functions[name]
-	return f, ok
+	return pc.find(pc.functions, name)
 }
 
 // DropProcedure removes a stored procedure.
@@ -212,14 +263,15 @@ func (pc *ProcedureCatalog) DropProcedure(name string, ifExists bool) error {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	if _, exists := pc.procedures[name]; !exists {
+	p, exists := pc.find(pc.procedures, name)
+	if !exists {
 		if ifExists {
 			return nil
 		}
 		return fmt.Errorf("procedure %q does not exist", name)
 	}
 
-	delete(pc.procedures, name)
+	delete(pc.procedures, Qualify(p.Database, p.Name))
 	return pc.save()
 }
 
@@ -228,46 +280,33 @@ func (pc *ProcedureCatalog) DropFunction(name string, ifExists bool) error {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	if _, exists := pc.functions[name]; !exists {
+	p, exists := pc.find(pc.functions, name)
+	if !exists {
 		if ifExists {
 			return nil
 		}
 		return fmt.Errorf("function %q does not exist", name)
 	}
 
-	delete(pc.functions, name)
+	delete(pc.functions, Qualify(p.Database, p.Name))
 	return pc.save()
 }
 
 // ListProcedures returns all stored procedures.
 func (pc *ProcedureCatalog) ListProcedures() []*ProcedureMeta {
-	pc.mu.RLock()
-	defer pc.mu.RUnlock()
-
-	result := make([]*ProcedureMeta, 0, len(pc.procedures))
-	for _, p := range pc.procedures {
-		result = append(result, p)
-	}
-	return result
+	return pc.list(pc.procedures)
 }
 
 // ListFunctions returns all stored functions.
 func (pc *ProcedureCatalog) ListFunctions() []*ProcedureMeta {
-	pc.mu.RLock()
-	defer pc.mu.RUnlock()
-
-	result := make([]*ProcedureMeta, 0, len(pc.functions))
-	for _, f := range pc.functions {
-		result = append(result, f)
-	}
-	return result
+	return pc.list(pc.functions)
 }
 
 // ProcedureExists checks if a procedure exists.
 func (pc *ProcedureCatalog) ProcedureExists(name string) bool {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	_, exists := pc.procedures[name]
+	_, exists := pc.find(pc.procedures, name)
 	return exists
 }
 
@@ -275,6 +314,6 @@ func (pc *ProcedureCatalog) ProcedureExists(name string) bool {
 func (pc *ProcedureCatalog) FunctionExists(name string) bool {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	_, exists := pc.functions[name]
+	_, exists := pc.find(pc.functions, name)
 	return exists
 }

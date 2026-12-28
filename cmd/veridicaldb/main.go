@@ -5,8 +5,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/pprof"
 	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/internal/build"
@@ -17,7 +24,9 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/config"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/engine"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/log"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/observability"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/pgwire"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/vacuum"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
 	tea "github.com/charmbracelet/bubbletea"
@@ -25,8 +34,9 @@ import (
 )
 
 var (
-	cfgFile string
-	useTUI  bool
+	cfgFile      string
+	useTUI       bool
+	serveNetwork bool
 )
 
 func main() {
@@ -50,6 +60,7 @@ Start with a specific config file:
 	// Global flags
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "config file path")
 	rootCmd.Flags().BoolVarP(&useTUI, "tui", "t", false, "use Terminal User Interface instead of REPL")
+	rootCmd.Flags().BoolVarP(&serveNetwork, "serve", "s", false, "start the PostgreSQL wire-protocol network server (with /metrics, /health, /ready, /live, and pprof) instead of the REPL/TUI")
 
 	// Version command
 	rootCmd.AddCommand(&cobra.Command{
@@ -143,8 +154,12 @@ Examples:
 		Long: `Restore the database from a base backup with optional point-in-time recovery.
 
 Examples:
-  # Restore to latest state
+  # Restore the database as it was when the backup was taken
   veridicaldb restore /backups/backup_20260106_120000.tar.gz /data/restored
+
+  # Restore to the latest archived state
+  veridicaldb restore /backups/backup_20260106_120000.tar.gz /data/restored \
+    --target-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
   # Restore to specific time (PITR)
   veridicaldb restore /backups/backup_20260106_120000.tar.gz /data/restored \
@@ -230,7 +245,7 @@ Examples:
 
 func runServer(cmd *cobra.Command, args []string) {
 	// Load configuration
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -268,6 +283,13 @@ func runServer(cmd *cobra.Command, args []string) {
 	// If TUI mode is requested, start the TUI instead of REPL
 	if useTUI {
 		runTUI(cfg, log)
+		return
+	}
+
+	// If network-serve mode is requested, start the pgwire server instead of
+	// the REPL/TUI.
+	if serveNetwork {
+		runPgServer(cfg, log)
 		return
 	}
 
@@ -309,23 +331,11 @@ func runBaseBackup(cmd *cobra.Command, args []string, output string) {
 	// Some cobra command handlers don't use the cmd/args directly; explicitly ignore to satisfy linters.
 	_ = cmd
 	_ = args
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
 	}
-
-	// Initialize WAL
-	walDir := cfg.Storage.WalDir
-	if walDir == "" {
-		walDir = cfg.Storage.DataDir + "/wal"
-	}
-	walMgr, err := wal.Open(walDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error opening WAL: %v\n", err)
-		os.Exit(1)
-	}
-	defer func() { _ = walMgr.Close() }()
 
 	// Create backup manager
 	backupCfg := &backup.Config{
@@ -336,7 +346,7 @@ func runBaseBackup(cmd *cobra.Command, args []string, output string) {
 		ArchiveCommand: cfg.Backup.ArchiveCommand,
 		RestoreCommand: cfg.Backup.RestoreCommand,
 	}
-	mgr, err := backup.NewManager(backupCfg, cfg.Storage.DataDir, walMgr)
+	mgr, err := backup.NewManager(backupCfg, cfg.Storage.DataDir, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating backup manager: %v\n", err)
 		os.Exit(1)
@@ -356,11 +366,15 @@ func runBaseBackup(cmd *cobra.Command, args []string, output string) {
 	fmt.Printf("  End LSN:   %d\n", meta.EndLSN)
 	fmt.Printf("  Duration:  %v\n", meta.EndTime.Sub(meta.StartTime))
 	fmt.Printf("  Checksum:  %s\n", meta.Checksum[:16]+"...")
+	if _, archiving, err := wal.ArchivedLSN(cfg.Storage.DataDir); err == nil && !archiving {
+		fmt.Println("\nThe WAL is not being archived, so this backup can only be restored as it is.")
+		fmt.Println("For point-in-time recovery, run 'veridicaldb wal archive' regularly, then take a new backup.")
+	}
 }
 
 // listBackups shows all available backups.
 func listBackups(cmd *cobra.Command, args []string) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -406,7 +420,7 @@ func listBackups(cmd *cobra.Command, args []string) {
 
 // verifyBackup checks backup integrity.
 func verifyBackup(cmd *cobra.Command, args []string) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -440,7 +454,7 @@ func runRestore(cmd *cobra.Command, args []string, targetTime, targetLSN, archiv
 	// Some cobra handlers accept cmd/args but don't need them; explicitly ignore to satisfy linters.
 	_ = cmd
 	_ = args
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -521,28 +535,21 @@ func runRestore(cmd *cobra.Command, args []string, targetTime, targetLSN, archiv
 	fmt.Printf("  Files Restored: %d\n", result.FilesRestored)
 	fmt.Printf("  WAL Segments Applied: %d\n", result.WALSegmentsApplied)
 	fmt.Printf("  Restored LSN: %d\n", result.RestoredLSN)
+	fmt.Printf("  Restored to:  %s\n", result.RestoredTime.Format(time.RFC3339))
 	fmt.Printf("  Duration: %v\n", result.EndTime.Sub(result.StartTime))
+	if result.WALSegmentsApplied > 0 {
+		fmt.Println("\nArchive the restored database to a different directory (backup.archive_dir):")
+		fmt.Println("its history has split off from the one archived so far.")
+	}
 }
 
 // archiveWAL archives the current WAL segment.
 func archiveWAL(cmd *cobra.Command, args []string) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
 	}
-
-	walDir := cfg.Storage.WalDir
-	if walDir == "" {
-		walDir = cfg.Storage.DataDir + "/wal"
-	}
-
-	walMgr, err := wal.Open(walDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error opening WAL: %v\n", err)
-		os.Exit(1)
-	}
-	defer func() { _ = walMgr.Close() }()
 
 	archiveCfg := &backup.Config{
 		BackupDir:      cfg.Backup.BackupDir,
@@ -552,7 +559,7 @@ func archiveWAL(cmd *cobra.Command, args []string) {
 		ArchiveCommand: cfg.Backup.ArchiveCommand,
 		RestoreCommand: cfg.Backup.RestoreCommand,
 	}
-	archiver, err := backup.NewArchiver(archiveCfg, walDir, walMgr)
+	archiver, err := backup.NewArchiver(archiveCfg, cfg.Storage.DataDir, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -565,11 +572,15 @@ func archiveWAL(cmd *cobra.Command, args []string) {
 	}
 
 	fmt.Printf("WAL archived successfully (LSN: %d)\n", archiver.LastArchivedLSN())
+	if archiver.Gap() {
+		fmt.Println("Warning: some records were removed from the WAL before they were archived.")
+		fmt.Println("Take a new base backup: older ones cannot be rolled forward past this point.")
+	}
 }
 
 // listArchivedWAL shows archived WAL segments.
 func listArchivedWAL(cmd *cobra.Command, args []string) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -614,7 +625,7 @@ func listArchivedWAL(cmd *cobra.Command, args []string) {
 
 // runPrune removes old backups and WAL archives.
 func runPrune(dryRun bool, keepBackups, keepDays int) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -692,7 +703,7 @@ func runPrune(dryRun bool, keepBackups, keepDays int) {
 
 // runVacuum performs MVCC garbage collection on tables.
 func runVacuum(table string, full bool) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -709,71 +720,32 @@ func runVacuum(table string, full bool) {
 
 	fmt.Printf("Data directory: %s\n", cfg.Storage.DataDir)
 
-	// Initialize database components for standalone vacuum
-	pageSize := cfg.Storage.PageSize
-	if pageSize == 0 {
-		pageSize = 8192
-	}
-
-	tm, err := catalog.NewTableManager(cfg.Storage.DataDir, pageSize, nil)
+	// Open through the engine so recovery restores which transactions committed.
+	// Without that every transaction looks aborted, and vacuum removes live rows.
+	db, err := engine.Open(engine.ConfigFrom(cfg.Storage))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing table manager: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error opening database: %v\n", err)
 		os.Exit(1)
 	}
+	defer func() { _ = db.Close() }()
 
-	// Build vacuum adapters using the real storage and catalog
-	storageAdapter := vacuum.NewStorageAdapter(tm.Storage(), tm.DataDir(), tm.PageSize())
-
-	// Determine table list
-	var tables []string
-	if table != "" {
-		// Verify the table exists
-		allTables := tm.Catalog().ListTables()
-		found := false
-		for _, t := range allTables {
-			if t == table {
-				found = true
-				break
-			}
-		}
-		if !found {
-			fmt.Fprintf(os.Stderr, "Error: table %q not found\n", table)
-			os.Exit(1)
-		}
-		tables = []string{table}
-	} else {
-		tables = tm.Catalog().ListTables()
+	tables, err := findTables(db.Catalog(), table)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
-
 	if len(tables) == 0 {
 		fmt.Println("No tables found to vacuum.")
 		return
 	}
 
-	catalogAdapter := vacuum.NewSimpleCatalogAdapter(storageAdapter, tables)
-
-	// Create vacuum manager with a temporary transaction manager
-	txnMgr := txn.NewManager()
-	vacuumCfg := vacuum.DefaultConfig()
-	vacuumCfg.Enabled = false // We drive it manually, not as a daemon
-	vacuumMgr := vacuum.NewManager(vacuumCfg, txnMgr, storageAdapter, catalogAdapter)
-
-	ctx := context.Background()
-
-	if table != "" {
-		fmt.Printf("Vacuuming table: %s\n", table)
-		result := vacuumMgr.VacuumTable(ctx, table, full)
+	fmt.Printf("Vacuuming %d table(s)...\n", len(tables))
+	results, metrics := db.Vacuum(context.Background(), tables, full)
+	for _, result := range results {
 		printVacuumResult(result)
-	} else {
-		fmt.Printf("Vacuuming %d table(s)...\n", len(tables))
-		results := vacuumMgr.VacuumAll(ctx, full)
-		for _, result := range results {
-			printVacuumResult(result)
-		}
 	}
 
 	// Print summary from metrics
-	metrics := vacuumMgr.GetMetrics()
 	fmt.Println()
 	fmt.Printf("Vacuum completed in %v\n", time.Since(start))
 	fmt.Printf("  Tables processed:  %d\n", metrics.VacuumRunsTotal.Load())
@@ -784,6 +756,22 @@ func runVacuum(table string, full bool) {
 	if metrics.ErrorsTotal.Load() > 0 {
 		fmt.Printf("  Errors:            %d\n", metrics.ErrorsTotal.Load())
 	}
+}
+
+// findTables returns the tables a name given on the command line refers to: all
+// tables if it is empty, one if it is qualified as database.table, and
+// otherwise those of that name in any database.
+func findTables(cat *catalog.Catalog, name string) ([]*catalog.TableMeta, error) {
+	var found []*catalog.TableMeta
+	for _, meta := range cat.AllTables() {
+		if name == "" || meta.Name == name || meta.QualifiedName() == name {
+			found = append(found, meta)
+		}
+	}
+	if name != "" && len(found) == 0 {
+		return nil, fmt.Errorf("table %q not found", name)
+	}
+	return found, nil
 }
 
 // printVacuumResult displays a single table vacuum result.
@@ -806,7 +794,7 @@ func printVacuumResult(result *vacuum.VacuumResult) {
 func vacuumStatus(cmd *cobra.Command, args []string) {
 	_ = cmd
 	_ = args
-	cfg, err := config.Load(cfgFile)
+	cfg, err := config.LoadFile(cfgFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -826,26 +814,31 @@ func vacuumStatus(cmd *cobra.Command, args []string) {
 	fmt.Printf("  Cost delay:           %v\n", vacuumCfg.CostDelay)
 	fmt.Println()
 
-	// Initialize table manager to read live table stats
+	// Read the files directly: this works while a server has them open
 	pageSize := cfg.Storage.PageSize
 	if pageSize == 0 {
 		pageSize = 8192
 	}
 
-	tm, err := catalog.NewTableManager(cfg.Storage.DataDir, pageSize, nil)
+	cat, err := catalog.NewCatalog(cfg.Storage.DataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not open catalog: %v\n", err)
 		fmt.Println("Table Statistics: (unavailable)")
 		return
 	}
-
-	tables := tm.Catalog().ListTables()
+	files := make(map[string]string)
+	var tables []string
+	for _, meta := range cat.AllTables() {
+		tables = append(tables, meta.QualifiedName())
+		files[meta.QualifiedName()] = meta.StorageName()
+	}
 	if len(tables) == 0 {
 		fmt.Println("Table Statistics: (no tables)")
 		return
 	}
 
-	storageAdapter := vacuum.NewStorageAdapter(tm.Storage(), tm.DataDir(), tm.PageSize())
+	storageAdapter := vacuum.NewStorageAdapter(storage.NewStorage(cfg.Storage.DataDir, pageSize, nil))
+	storageAdapter.Resolve = func(table string) (string, error) { return files[table], nil }
 	catalogAdapter := vacuum.NewSimpleCatalogAdapter(storageAdapter, tables)
 
 	fmt.Printf("Table Statistics (%d tables):\n", len(tables))
@@ -882,11 +875,12 @@ func vacuumStatus(cmd *cobra.Command, args []string) {
 
 // runTUI starts the Terminal User Interface
 func runTUI(cfg *config.Config, log *log.Logger) {
-	db, err := engine.Open(engine.Config{
-		DataDir:  cfg.Storage.DataDir,
-		PageSize: cfg.Storage.PageSize,
-		Logger:   log,
-	})
+	for _, message := range cfg.Unused() {
+		log.Warn(message)
+	}
+	dbConfig := engine.ConfigFrom(cfg.Storage)
+	dbConfig.Logger = log
+	db, err := engine.Open(dbConfig)
 	if err != nil {
 		log.Error("Failed to open database", "error", err)
 		fmt.Fprintf(os.Stderr, "Error: could not initialize database: %v\n", err)
@@ -914,10 +908,41 @@ func runTUI(cfg *config.Config, log *log.Logger) {
 		)
 	}
 
-	// Create TUI model
-	model := tui.New(session)
+	// Build a backup manager for the TUI's Backup screen, sharing the
+	// engine's live WAL handle rather than opening a second one on the same
+	// files (unlike the standalone `veridicaldb backup` commands, which run
+	// as separate short-lived processes and so safely open their own).
+	backupCfg := &backup.Config{
+		BackupDir:      cfg.Backup.BackupDir,
+		ArchiveDir:     cfg.Backup.ArchiveDir,
+		Compress:       cfg.Backup.Compress,
+		RetentionDays:  cfg.Backup.RetentionDays,
+		ArchiveCommand: cfg.Backup.ArchiveCommand,
+		RestoreCommand: cfg.Backup.RestoreCommand,
+	}
+	backupMgr, err := backup.NewManager(backupCfg, cfg.Storage.DataDir, db.WAL())
+	if err != nil {
+		log.Warn("Backup manager unavailable; the TUI's Backup screen will be disabled", "error", err)
+		backupMgr = nil
+	} else {
+		backupMgr.SetCheckpointFunc(db.Checkpoint)
+	}
 
-	// Run the TUI application
+	// Create TUI model
+	model := tui.New(session, backupMgr)
+
+	// Run the TUI application. A panic inside Bubble Tea's Update/View (a bug
+	// in a screen) must not crash the process and leave the terminal stuck in
+	// the alt-screen buffer with raw mode still enabled; recover, log it, and
+	// exit with a clear message instead.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("TUI panic recovered", "panic", r)
+			fmt.Fprintf(os.Stderr, "\nVeridicalDB TUI crashed and recovered: %v\n", r)
+			os.Exit(1)
+		}
+	}()
+
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		log.Error("TUI error", "error", err)
@@ -926,4 +951,134 @@ func runTUI(cfg *config.Config, log *log.Logger) {
 	}
 
 	log.Info("TUI shutdown gracefully")
+}
+
+// runPgServer starts the PostgreSQL wire-protocol network server along with
+// its observability endpoints (/metrics, /health, /ready, /live, pprof).
+// This is the converged replacement for the former separate cmd/server
+// binary, which diverged from this one (no TUI, not built by the Dockerfile
+// or `make build`) and has been retired.
+func runPgServer(cfg *config.Config, log *log.Logger) {
+	for _, message := range cfg.Unused() {
+		log.Warn(message)
+	}
+	dbConfig := engine.ConfigFrom(cfg.Storage)
+	dbConfig.Logger = log
+	db, err := engine.Open(dbConfig)
+	if err != nil {
+		log.Error("Failed to open database", "error", err)
+		fmt.Fprintf(os.Stderr, "Error: could not initialize database: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = db.Close() }()
+
+	session := db.NewSession()
+
+	coord, err := cli.SetupShardCoordinator(cfg, session)
+	if err != nil {
+		log.Error("Failed to initialize shard coordinator", "error", err)
+		fmt.Fprintf(os.Stderr, "Error: failed to initialize sharding: %v\n", err)
+		os.Exit(1)
+	}
+	if coord != nil {
+		defer func() {
+			if err := coord.Close(); err != nil {
+				log.Warn("Failed to close shard coordinator", "error", err)
+			}
+		}()
+		log.Info("Shard coordinator connected",
+			"shards", len(cfg.Sharding.Nodes),
+			"shard_key", cfg.Sharding.ShardKeyColumn,
+		)
+	}
+
+	sysCatalog := observability.NewSystemCatalog(db.TxnManager(), nil, db.Catalog())
+	sysCatalog.SetStatistics(db.Stats())
+	if coord != nil {
+		sysCatalog.SetShardMetricsProvider(coord)
+	}
+
+	obsPort := cfg.Server.ObservabilityPort
+	if obsPort <= 0 {
+		obsPort = 8081
+	}
+
+	obsMux := http.NewServeMux()
+	obsMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprint(w, sysCatalog.PrometheusMetrics())
+	})
+	obsMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":    "healthy",
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"tables":    len(db.Catalog().AllTables()),
+			"version":   build.Version,
+		})
+	})
+	obsMux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+	})
+	obsMux.HandleFunc("/live", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "alive"})
+	})
+	obsMux.HandleFunc("/debug/pprof/", pprof.Index)
+	obsMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	obsMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	obsMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	obsMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+
+	obsServer := &http.Server{
+		Addr:              net.JoinHostPort(cfg.Server.Host, strconv.Itoa(obsPort)),
+		Handler:           obsMux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// No write timeout: a CPU profile takes as long as it is asked to.
+	}
+	go func() {
+		log.Info("Starting observability server", "port", obsPort)
+		if err := obsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Error("Observability server failed", "error", err)
+		}
+	}()
+	defer func() { _ = obsServer.Close() }()
+
+	tlsCfg, err := cfg.PgWire.TLS.BuildTLSConfig()
+	if err != nil {
+		log.Error("invalid TLS configuration", "error", err)
+		os.Exit(1)
+	}
+
+	pgServer := pgwire.NewServer(pgwire.ServerConfig{
+		Host:           cfg.Server.Host,
+		MaxConnections: cfg.Server.MaxConnections,
+		ReadTimeout:    time.Duration(cfg.Server.ReadTimeoutSec) * time.Second,
+		WriteTimeout:   time.Duration(cfg.Server.WriteTimeoutSec) * time.Second,
+
+		Port:          cfg.Server.Port,
+		Logger:        log,
+		NewSession:    db.NewSession,
+		ServerVersion: build.Version,
+		TLSConfig:     tlsCfg,
+	})
+	if err := pgServer.Start(cfg.Server.Port); err != nil {
+		log.Error("Failed to start pgwire server", "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = pgServer.Stop() }()
+
+	log.Info("PostgreSQL wire protocol server started", "host", cfg.Server.Host, "port", cfg.Server.Port)
+	fmt.Printf("VeridicalDB is ready to accept connections on %s\n", net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port)))
+	if ip := net.ParseIP(cfg.Server.Host); ip != nil && ip.IsLoopback() {
+		fmt.Println("Only this machine can connect; set server.host to 0.0.0.0 to allow others.")
+	}
+	fmt.Println("Connect using: psql -h localhost -p", cfg.Server.Port, "-U admin")
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	<-sigChan
+	log.Info("Shutting down server...")
 }

@@ -1,6 +1,8 @@
 package pgwire
 
 import (
+	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"testing"
@@ -10,9 +12,16 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/log"
 )
 
+// featureMatrixAdminPassword is a fixed admin password for this test's
+// engine.Open, so the test can complete the real pgwire password handshake
+// (processStartup now requires one whenever a user catalog is attached, as
+// it is for every session db.NewSession produces) instead of relying on a
+// randomly generated one it has no way to read back.
+const featureMatrixAdminPassword = "feature-matrix-test-password"
+
 // TestWireProtocolFeatureMatrix drives the full SQL feature surface over a real
-// socket, against a server assembled the way cmd/server assembles it: an
-// engine.DB whose NewSession wires in every optional capability.
+// socket, against a server assembled the way `veridicaldb --serve` assembles
+// it: an engine.DB whose NewSession wires in every optional capability.
 //
 // This is the acceptance test for plan phase P1 (engine.Open). Before P1 the
 // "advanced" cases failed over the wire ("index manager not configured", etc.)
@@ -23,7 +32,7 @@ import (
 func TestWireProtocolFeatureMatrix(t *testing.T) {
 	conn := startFeatureMatrixServer(t)
 
-	if _, err := startupAndDrainReady(conn); err != nil {
+	if _, err := startupAuthAndDrainReady(conn, "admin", featureMatrixAdminPassword); err != nil {
 		t.Fatalf("startup handshake failed: %v", err)
 	}
 
@@ -106,8 +115,56 @@ func mustWireQuery(t *testing.T, conn net.Conn, query string) {
 	}
 }
 
+// startupAuthAndDrainReady sends a startup message, then completes the
+// cleartext-password handshake processStartup now performs whenever the
+// session has a user catalog attached, and drains through ReadyForQuery.
+func startupAuthAndDrainReady(conn net.Conn, username, password string) ([]backendMessage, error) {
+	var startupBuf bytes.Buffer
+	startupBuf.Write([]byte{0, 0, 0, 0})
+	_ = binary.Write(&startupBuf, binary.BigEndian, int32(ProtocolVersionNumber))
+	startupBuf.WriteString("user")
+	startupBuf.WriteByte(0)
+	startupBuf.WriteString(username)
+	startupBuf.WriteByte(0)
+	startupBuf.WriteString("database")
+	startupBuf.WriteByte(0)
+	startupBuf.WriteString("test")
+	startupBuf.WriteByte(0)
+	startupBuf.WriteByte(0)
+
+	startupBytes := startupBuf.Bytes()
+	binary.BigEndian.PutUint32(startupBytes[0:4], uint32(len(startupBytes)))
+
+	if _, err := conn.Write(startupBytes); err != nil {
+		return nil, err
+	}
+
+	// Expect a single AuthenticationCleartextPassword message before the
+	// client may send its password.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		return nil, err
+	}
+	authPayloadLen := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+	authPayload := make([]byte, authPayloadLen)
+	if authPayloadLen > 0 {
+		if _, err := io.ReadFull(conn, authPayload); err != nil {
+			return nil, err
+		}
+	}
+
+	pwPayload := append([]byte(password), 0)
+	if err := sendFrontendMessage(conn, MsgPassword, pwPayload); err != nil {
+		return nil, err
+	}
+
+	return readMessagesUntilReady(conn)
+}
+
 func startFeatureMatrixServer(t *testing.T) net.Conn {
 	t.Helper()
+	t.Setenv("VERIDICALDB_DEFAULT_ADMIN_PASSWORD", featureMatrixAdminPassword)
 
 	db, err := engine.Open(engine.Config{DataDir: t.TempDir()})
 	if err != nil {

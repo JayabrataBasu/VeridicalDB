@@ -62,6 +62,43 @@ func (p *Parser) expect(t token.TokenType) error {
 
 // Parse parses a single SQL statement.
 func (p *Parser) Parse() (ast.Statement, error) {
+	stmt, err := p.parseStatement()
+	if err != nil {
+		return nil, err
+	}
+	for p.curTokenIs(token.TOKEN_SEMICOLON) {
+		p.nextToken()
+	}
+	if !p.curTokenIs(token.TOKEN_EOF) {
+		// Never ignore it: it may be the misspelt WHERE of a DELETE.
+		return nil, fmt.Errorf("unexpected %q at position %d, after the end of the statement", p.cur.Literal, p.cur.Pos)
+	}
+	return stmt, nil
+}
+
+// Split separates statements joined by semicolons. If one of them has a syntax
+// error, the last element is that statement and everything after it.
+func Split(sql string) []string {
+	var statements []string
+	for {
+		p := NewParser(sql)
+		for p.curTokenIs(token.TOKEN_SEMICOLON) {
+			p.nextToken()
+		}
+		if p.curTokenIs(token.TOKEN_EOF) {
+			return statements
+		}
+		_, err := p.parseStatement()
+		if err != nil || !p.curTokenIs(token.TOKEN_SEMICOLON) {
+			return append(statements, sql)
+		}
+		statements = append(statements, sql[:p.cur.Pos])
+		sql = sql[p.cur.Pos+1:]
+	}
+}
+
+// parseStatement parses a statement that may be followed by something else.
+func (p *Parser) parseStatement() (ast.Statement, error) {
 	switch p.cur.Type {
 	case token.TOKEN_WITH:
 		return p.parseWith()
@@ -87,6 +124,11 @@ func (p *Parser) Parse() (ast.Statement, error) {
 		return p.parseDrop()
 	case token.TOKEN_BEGIN:
 		return p.parseBegin()
+	case token.TOKEN_IDENT:
+		if strings.EqualFold(p.cur.Literal, "START") && strings.EqualFold(p.peek.Literal, "TRANSACTION") {
+			return p.parseBegin()
+		}
+		return nil, fmt.Errorf("unexpected token %v (%q) at position %d", p.cur.Type, p.cur.Literal, p.cur.Pos)
 	case token.TOKEN_COMMIT:
 		return p.parseCommit()
 	case token.TOKEN_ROLLBACK:
@@ -101,6 +143,8 @@ func (p *Parser) Parse() (ast.Statement, error) {
 		return p.parseExplain()
 	case token.TOKEN_ANALYZE:
 		return p.parseAnalyze()
+	case token.TOKEN_VACUUM:
+		return p.parseVacuum()
 	case token.TOKEN_MERGE:
 		return p.parseMerge()
 	case token.TOKEN_PREPARE:
@@ -302,52 +346,56 @@ func (p *Parser) parseSelectFull(parseTrailingClauses bool) (*ast.SelectStmt, er
 	}
 	stmt.Columns = cols
 
-	// FROM
-	if err := p.expect(token.TOKEN_FROM); err != nil {
-		return nil, err
-	}
+	// FROM is optional: a SELECT with only an expression list (SELECT 1;,
+	// SELECT NOW();, or a recursive-CTE anchor with no seed table) has no
+	// table to reference at all. See AUDIT_2026-10.md finding Q6 — this
+	// used to be unconditionally required, so even trivial, extremely
+	// common SELECTs like "SELECT 1;" failed to parse outright.
+	if p.curTokenIs(token.TOKEN_FROM) {
+		p.nextToken() // consume FROM
 
-	// Table name (can be a keyword like "target" used as identifier)
-	if !p.isIdentifierOrContextualKeyword() {
-		return nil, fmt.Errorf("expected table name, got %v", p.cur.Type)
-	}
-	tableName, err := p.parseIdentifier()
-	if err != nil {
-		return nil, err
-	}
-	// Qualified table name, e.g. information_schema.tables. Only the schema-
-	// qualified form is meaningful today (VeridicalDB has a single "public"
-	// schema); the joined name is stored verbatim in TableName. The part after
-	// the dot may lex as a keyword (e.g. "tables", "columns"), so match on the
-	// literal rather than the token type.
-	if p.cur.Literal == "." {
-		p.nextToken() // consume '.'
-		if !isNamePart(p.cur.Literal) {
-			return nil, fmt.Errorf("expected name after '.', got %v (%q)", p.cur.Type, p.cur.Literal)
-		}
-		tableName = tableName + "." + p.cur.Literal
-		p.nextToken()
-	}
-	stmt.TableName = tableName
-
-	// Optional table alias: AS alias or just alias
-	if p.curTokenIs(token.TOKEN_AS) {
-		p.nextToken() // consume AS
+		// Table name (can be a keyword like "target" used as identifier)
 		if !p.isIdentifierOrContextualKeyword() {
-			return nil, fmt.Errorf("expected alias after AS")
+			return nil, fmt.Errorf("expected table name, got %v", p.cur.Type)
 		}
-		alias, err := p.parseIdentifier()
+		tableName, err := p.parseIdentifier()
 		if err != nil {
 			return nil, err
 		}
-		stmt.TableAlias = alias
-	} else if p.isIdentifierOrContextualKeyword() && !p.isKeyword() {
-		// Implicit alias without AS
-		alias, err := p.parseIdentifier()
-		if err != nil {
-			return nil, err
+		// Qualified table name, e.g. information_schema.tables. Only the schema-
+		// qualified form is meaningful today (VeridicalDB has a single "public"
+		// schema); the joined name is stored verbatim in TableName. The part after
+		// the dot may lex as a keyword (e.g. "tables", "columns"), so match on the
+		// literal rather than the token type.
+		if p.cur.Literal == "." {
+			p.nextToken() // consume '.'
+			if !isNamePart(p.cur.Literal) {
+				return nil, fmt.Errorf("expected name after '.', got %v (%q)", p.cur.Type, p.cur.Literal)
+			}
+			tableName = tableName + "." + p.cur.Literal
+			p.nextToken()
 		}
-		stmt.TableAlias = alias
+		stmt.TableName = tableName
+
+		// Optional table alias: AS alias or just alias
+		if p.curTokenIs(token.TOKEN_AS) {
+			p.nextToken() // consume AS
+			if !p.isIdentifierOrContextualKeyword() {
+				return nil, fmt.Errorf("expected alias after AS")
+			}
+			alias, err := p.parseIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			stmt.TableAlias = alias
+		} else if p.isIdentifierOrContextualKeyword() && !p.isKeyword() {
+			// Implicit alias without AS
+			alias, err := p.parseIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			stmt.TableAlias = alias
+		}
 	}
 
 	// Optional JOIN clauses (including LATERAL)
@@ -536,15 +584,33 @@ func (p *Parser) parseSelectFull(parseTrailingClauses bool) (*ast.SelectStmt, er
 }
 
 // parseOrderByList parses: column [ASC|DESC] [, column [ASC|DESC] ...]
+// parseColumnName parses a column name with an optional table: a or t.a.
+func (p *Parser) parseColumnName() (string, error) {
+	name := p.cur.Literal
+	p.nextToken()
+	if p.cur.Literal == "." && !p.curTokenIs(token.TOKEN_STRING) {
+		p.nextToken()
+		if !p.isWord() {
+			return "", fmt.Errorf("expected column name after '.', got %q", p.cur.Literal)
+		}
+		name += "." + p.cur.Literal
+		p.nextToken()
+	}
+	return name, nil
+}
+
 func (p *Parser) parseOrderByList() ([]ast.OrderByClause, error) {
 	var orderBy []ast.OrderByClause
 
 	for {
-		if !p.isIdentifierOrContextualKeyword() {
+		if !p.isWord() || p.isKeyword() { // it may be an alias like "rank"
 			return nil, fmt.Errorf("expected column name in ORDER BY, got %v", p.cur.Type)
 		}
-		clause := ast.OrderByClause{Column: p.cur.Literal}
-		p.nextToken()
+		name, err := p.parseColumnName()
+		if err != nil {
+			return nil, err
+		}
+		clause := ast.OrderByClause{Column: name}
 
 		// Optional ASC/DESC
 		if p.curTokenIs(token.TOKEN_ASC) {
@@ -631,7 +697,7 @@ func (p *Parser) parseGroupByClause() ([]string, []ast.GroupingSet, error) {
 
 		} else if p.isIdentifierOrContextualKeyword() {
 			// Simple column name
-			colName, err := p.parseIdentifier()
+			colName, err := p.parseColumnName()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -947,6 +1013,27 @@ func (p *Parser) isIdentifierOrContextualKeyword() bool {
 	return false
 }
 
+// isWord returns true if the current token is an identifier or any keyword.
+func (p *Parser) isWord() bool {
+	return !p.curTokenIs(token.TOKEN_STRING) && isNamePart(p.cur.Literal)
+}
+
+// parseColumnAliasInto parses an optional column alias: "AS name", or just a
+// name. After AS, any word will do, even a keyword.
+func (p *Parser) parseColumnAliasInto(col *ast.SelectColumn) error {
+	if p.curTokenIs(token.TOKEN_AS) {
+		p.nextToken() // consume AS
+		if !p.isWord() || p.curTokenIs(token.TOKEN_FROM) {
+			return fmt.Errorf("expected alias name after AS")
+		}
+	} else if !p.curTokenIs(token.TOKEN_IDENT) {
+		return nil
+	}
+	col.Alias = p.cur.Literal
+	p.nextToken()
+	return nil
+}
+
 // parseIdentifier parses an identifier, which can be either a regular identifier
 // or a contextual keyword being used as an identifier.
 func (p *Parser) parseIdentifier() (string, error) {
@@ -1111,17 +1198,8 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 
 			col := ast.SelectColumn{Expression: windowExpr}
 
-			// Check for alias
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken()
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
@@ -1136,12 +1214,19 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 			}
 
 			var arg string
-			if p.curTokenIs(token.TOKEN_STAR) {
+			distinct := p.curTokenIs(token.TOKEN_DISTINCT)
+			if distinct {
+				p.nextToken()
+			}
+			if p.curTokenIs(token.TOKEN_STAR) && !distinct {
 				arg = "*"
 				p.nextToken()
 			} else if p.curTokenIs(token.TOKEN_IDENT) {
-				arg = p.cur.Literal
-				p.nextToken()
+				name, err := p.parseColumnName()
+				if err != nil {
+					return nil, err
+				}
+				arg = name
 			} else {
 				return nil, fmt.Errorf("expected column name or * in %s(), got %v", funcName, p.cur.Type)
 			}
@@ -1152,6 +1237,9 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 
 			// Check if this is a window function (aggregate with OVER clause)
 			if p.curTokenIs(token.TOKEN_OVER) {
+				if distinct {
+					return nil, fmt.Errorf("DISTINCT is not supported in window functions")
+				}
 				overClause, err := p.parseOverClause()
 				if err != nil {
 					return nil, err
@@ -1171,38 +1259,33 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 
 				col := ast.SelectColumn{Expression: windowExpr}
 
-				// Check for alias
-				if p.curTokenIs(token.TOKEN_AS) {
-					p.nextToken()
-					if !p.curTokenIs(token.TOKEN_IDENT) {
-						return nil, fmt.Errorf("expected alias name after AS")
-					}
-					col.Alias = p.cur.Literal
-					p.nextToken()
-				} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-					col.Alias = p.cur.Literal
-					p.nextToken()
+				if err := p.parseColumnAliasInto(&col); err != nil {
+					return nil, err
 				}
 
 				cols = append(cols, col)
 			} else {
 				// Regular aggregate function (no OVER)
-				col := ast.SelectColumn{
-					Aggregate: &ast.AggregateFunc{Function: funcName, Arg: arg},
+				// An operator may follow: SUM(a) / COUNT(*).
+				var argExpr ast.Expression = &ast.ColumnRef{Name: arg}
+				if arg == "*" {
+					argExpr = &ast.LiteralExpr{Value: catalog.NewText("*")}
+				}
+				if distinct {
+					argExpr = &ast.FunctionExpr{Name: "DISTINCT", Args: []ast.Expression{argExpr}}
+				}
+				var call ast.Expression = &ast.FunctionExpr{Name: funcName, Args: []ast.Expression{argExpr}}
+				expr, err := p.continueExpressionFrom(call)
+				if err != nil {
+					return nil, err
+				}
+				col := ast.SelectColumn{Expression: expr}
+				if expr == call {
+					col = ast.SelectColumn{Aggregate: &ast.AggregateFunc{Function: funcName, Arg: arg, Distinct: distinct}}
 				}
 
-				// Check for alias: AS name or just name
-				if p.curTokenIs(token.TOKEN_AS) {
-					p.nextToken() // consume AS
-					if !p.curTokenIs(token.TOKEN_IDENT) {
-						return nil, fmt.Errorf("expected alias name after AS")
-					}
-					col.Alias = p.cur.Literal
-					p.nextToken()
-				} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-					// Implicit alias (without AS)
-					col.Alias = p.cur.Literal
-					p.nextToken()
+				if err := p.parseColumnAliasInto(&col); err != nil {
+					return nil, err
 				}
 
 				cols = append(cols, col)
@@ -1216,18 +1299,8 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 
 			col := ast.SelectColumn{Expression: expr}
 
-			// Check for alias: AS name or just name
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken() // consume AS
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				// Implicit alias (without AS)
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
@@ -1240,66 +1313,48 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 
 			col := ast.SelectColumn{Expression: expr}
 
-			// Check for alias: AS name or just name
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken() // consume AS
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				// Implicit alias (without AS)
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
 		} else if p.isFunctionToken() {
-			// Parse general function expression (CAST, EXTRACT, string functions, math functions)
+			// Parse general function expression (CAST, EXTRACT, string functions, math functions),
+			// then continue into any following operator (e.g. UPPER(name) || '!') instead of
+			// stopping at the bare function call. See AUDIT_2026-10.md.
 			expr, err := p.parsePrimaryExpression()
+			if err != nil {
+				return nil, err
+			}
+			expr, err = p.continueExpressionFrom(expr)
 			if err != nil {
 				return nil, err
 			}
 
 			col := ast.SelectColumn{Expression: expr}
 
-			// Check for alias: AS name or just name
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken() // consume AS
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				// Implicit alias (without AS)
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
-		} else if p.curTokenIs(token.TOKEN_INT) || p.curTokenIs(token.TOKEN_STRING) || p.curTokenIs(token.TOKEN_TRUE) || p.curTokenIs(token.TOKEN_FALSE) || p.curTokenIs(token.TOKEN_NULL) {
-			// Parse literal as expression (e.g., SELECT 1 FROM dual)
+		} else if p.curTokenIs(token.TOKEN_INT) || p.curTokenIs(token.TOKEN_FLOAT) || p.curTokenIs(token.TOKEN_MINUS) || p.curTokenIs(token.TOKEN_STRING) || p.curTokenIs(token.TOKEN_TRUE) || p.curTokenIs(token.TOKEN_FALSE) || p.curTokenIs(token.TOKEN_NULL) {
+			// Parse literal as expression (e.g., SELECT 1 FROM dual), then
+			// continue into any following operator (e.g. 1+1) instead of
+			// stopping at the bare literal. See AUDIT_2026-10.md.
 			expr, err := p.parsePrimaryExpression()
+			if err != nil {
+				return nil, err
+			}
+			expr, err = p.continueExpressionFrom(expr)
 			if err != nil {
 				return nil, err
 			}
 
 			col := ast.SelectColumn{Expression: expr}
 
-			// Check for alias: AS name or just name
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken() // consume AS
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				// Implicit alias (without AS)
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
@@ -1317,25 +1372,44 @@ func (p *Parser) parseSelectColumns() ([]ast.SelectColumn, error) {
 				p.nextToken()
 			}
 
-			col := ast.SelectColumn{Name: name}
+			// A bare column reference (the overwhelmingly common case) is
+			// kept as col.Name, matching every existing caller's shape
+			// expectations exactly. But if an operator follows (e.g.
+			// "price + tax", "qty * price"), it must become part of the
+			// column's expression instead of being silently dropped along
+			// with everything after it (including FROM/alias/etc.) — see
+			// AUDIT_2026-10.md. continueExpressionFrom is a no-op (returns
+			// the same value, no tokens consumed) when nothing follows
+			// that it recognizes, so this is always safe to call.
+			nameRef := &ast.ColumnRef{Name: name}
+			continued, err := p.continueExpressionFrom(nameRef)
+			if err != nil {
+				return nil, err
+			}
 
-			// Check for alias: AS name or just name
-			if p.curTokenIs(token.TOKEN_AS) {
-				p.nextToken() // consume AS
-				if !p.curTokenIs(token.TOKEN_IDENT) {
-					return nil, fmt.Errorf("expected alias name after AS")
-				}
-				col.Alias = p.cur.Literal
-				p.nextToken()
-			} else if p.curTokenIs(token.TOKEN_IDENT) && !p.isKeyword() {
-				// Implicit alias (without AS)
-				col.Alias = p.cur.Literal
-				p.nextToken()
+			var col ast.SelectColumn
+			if continued == ast.Expression(nameRef) {
+				col = ast.SelectColumn{Name: name}
+			} else {
+				col = ast.SelectColumn{Expression: continued}
+			}
+
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
 			}
 
 			cols = append(cols, col)
 		} else {
-			return nil, fmt.Errorf("expected column name or *, got %v", p.cur.Type)
+			// Anything else that is an expression: (a + b) * 2, a subquery
+			expr, err := p.ParseExpression()
+			if err != nil {
+				return nil, fmt.Errorf("expected column name, expression or *: %w", err)
+			}
+			col := ast.SelectColumn{Expression: expr}
+			if err := p.parseColumnAliasInto(&col); err != nil {
+				return nil, err
+			}
+			cols = append(cols, col)
 		}
 
 		if !p.curTokenIs(token.TOKEN_COMMA) {
@@ -2279,6 +2353,25 @@ func (p *Parser) parseForeignKeyDef() (ast.ForeignKeyDef, error) {
 	return fk, nil
 }
 
+// parseFloatType parses the name of the floating-point type.
+func (p *Parser) parseFloatType() error {
+	name := strings.ToUpper(p.cur.Literal)
+	switch name {
+	case "FLOAT", "REAL", "FLOAT8", "FLOAT4":
+		p.nextToken()
+	case "DOUBLE":
+		p.nextToken()
+		if p.curTokenIs(token.TOKEN_IDENT) && strings.EqualFold(p.cur.Literal, "PRECISION") {
+			p.nextToken()
+		}
+	case "DECIMAL", "NUMERIC":
+		return fmt.Errorf("%s is not supported: use FLOAT, which is not exact, or store scaled integers", name)
+	default:
+		return fmt.Errorf("unknown type %q", p.cur.Literal)
+	}
+	return nil
+}
+
 func (p *Parser) parseColumnDef() (ast.ColumnDef, error) {
 	col := ast.ColumnDef{}
 
@@ -2327,6 +2420,12 @@ func (p *Parser) parseColumnDef() (ast.ColumnDef, error) {
 		col.Type = catalog.TypeDate
 	case token.TOKEN_JSON_TYPE:
 		col.Type = catalog.TypeJSON
+	case token.TOKEN_IDENT:
+		if err := p.parseFloatType(); err != nil {
+			return col, err
+		}
+		col.Type = catalog.TypeFloat64
+		goto parseModifiers
 	default:
 		return col, fmt.Errorf("expected type, got %v (%q)", p.cur.Type, p.cur.Literal)
 	}
@@ -2688,12 +2787,50 @@ func (p *Parser) ParseExpression() (ast.Expression, error) {
 	return p.parseOrExpr()
 }
 
+// continueExpressionFrom completes a full expression given an
+// already-parsed primary-level operand (left), threading it up through
+// every precedence level exactly as ParseExpression would if it had
+// parsed left itself from scratch. Used where a caller first special-cases
+// how to obtain the leftmost primary (e.g. a literal, a bare column name,
+// or a function call parsed via parsePrimaryExpression) but must still
+// support a following binary/comparison/logical operator rather than
+// stopping at that primary. See AUDIT_2026-10.md: parseSelectColumns used
+// to stop at the primary for literal/identifier-starting columns, so
+// "SELECT 1+1;" and "SELECT price + tax FROM t;" silently truncated
+// instead of parsing (or erroring on) the rest of the expression.
+func (p *Parser) continueExpressionFrom(left ast.Expression) (ast.Expression, error) {
+	left, err := p.continueJSONExpr(left)
+	if err != nil {
+		return nil, err
+	}
+	left, err = p.continueMulExpr(left)
+	if err != nil {
+		return nil, err
+	}
+	left, err = p.continueAddExpr(left)
+	if err != nil {
+		return nil, err
+	}
+	left, err = p.continueComparisonExpr(left)
+	if err != nil {
+		return nil, err
+	}
+	left, err = p.continueAndExpr(left)
+	if err != nil {
+		return nil, err
+	}
+	return p.continueOrExpr(left)
+}
+
 func (p *Parser) parseOrExpr() (ast.Expression, error) {
 	left, err := p.parseAndExpr()
 	if err != nil {
 		return nil, err
 	}
+	return p.continueOrExpr(left)
+}
 
+func (p *Parser) continueOrExpr(left ast.Expression) (ast.Expression, error) {
 	for p.curTokenIs(token.TOKEN_OR) {
 		op := p.cur.Type
 		p.nextToken()
@@ -2712,7 +2849,10 @@ func (p *Parser) parseAndExpr() (ast.Expression, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.continueAndExpr(left)
+}
 
+func (p *Parser) continueAndExpr(left ast.Expression) (ast.Expression, error) {
 	for p.curTokenIs(token.TOKEN_AND) {
 		op := p.cur.Type
 		p.nextToken()
@@ -2752,7 +2892,10 @@ func (p *Parser) parseComparisonExpr() (ast.Expression, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.continueComparisonExpr(left)
+}
 
+func (p *Parser) continueComparisonExpr(left ast.Expression) (ast.Expression, error) {
 	// Check for NOT IN or NOT BETWEEN first
 	isNot := false
 	if p.curTokenIs(token.TOKEN_NOT) {
@@ -2886,7 +3029,10 @@ func (p *Parser) parseAddExpr() (ast.Expression, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.continueAddExpr(left)
+}
 
+func (p *Parser) continueAddExpr(left ast.Expression) (ast.Expression, error) {
 	for p.curTokenIs(token.TOKEN_PLUS) || p.curTokenIs(token.TOKEN_MINUS) {
 		op := p.cur.Type
 		p.nextToken()
@@ -2906,7 +3052,10 @@ func (p *Parser) parseMulExpr() (ast.Expression, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.continueMulExpr(left)
+}
 
+func (p *Parser) continueMulExpr(left ast.Expression) (ast.Expression, error) {
 	for p.curTokenIs(token.TOKEN_STAR) || p.curTokenIs(token.TOKEN_SLASH) {
 		op := p.cur.Type
 		p.nextToken()
@@ -2926,7 +3075,15 @@ func (p *Parser) parseJSONExpr() (ast.Expression, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.continueJSONExpr(left)
+}
 
+// continueJSONExpr continues parsing JSON postfix operators (->, ->>, etc.)
+// starting from an already-parsed left operand. Used both by parseJSONExpr
+// and by parseSelectColumns' expression continuation (see
+// AUDIT_2026-10.md: SELECT column lists silently truncated instead of
+// parsing a full expression for literal/identifier-starting columns).
+func (p *Parser) continueJSONExpr(left ast.Expression) (ast.Expression, error) {
 	// Handle JSON postfix operators
 	for {
 		switch p.cur.Type {
@@ -3110,6 +3267,14 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 		}
 		return &ast.LiteralExpr{Value: catalog.NewInt64(val)}, nil
 
+	case token.TOKEN_FLOAT:
+		val, err := strconv.ParseFloat(p.cur.Literal, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid number: %s", p.cur.Literal)
+		}
+		p.nextToken()
+		return &ast.LiteralExpr{Value: catalog.NewFloat64(val)}, nil
+
 	case token.TOKEN_STRING:
 		val := p.cur.Literal
 		p.nextToken()
@@ -3274,21 +3439,49 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 	}
 }
 
-// parseBegin parses: BEGIN
+// skipTransactionWord skips the optional word in BEGIN TRANSACTION.
+func (p *Parser) skipTransactionWord() {
+	if p.isWord() && (strings.EqualFold(p.cur.Literal, "TRANSACTION") || strings.EqualFold(p.cur.Literal, "WORK")) {
+		p.nextToken()
+	}
+}
+
+// parseBegin parses: BEGIN [TRANSACTION | WORK] [mode [, ...]]
 func (p *Parser) parseBegin() (*ast.BeginStmt, error) {
-	p.nextToken() // consume BEGIN
+	p.nextToken() // consume BEGIN or START
+	p.skipTransactionWord()
+	for !p.curTokenIs(token.TOKEN_EOF) && !p.curTokenIs(token.TOKEN_SEMICOLON) {
+		var mode []string
+		for p.isWord() {
+			mode = append(mode, strings.ToUpper(p.cur.Literal))
+			p.nextToken()
+		}
+		switch m := strings.Join(mode, " "); m {
+		case "ISOLATION LEVEL READ UNCOMMITTED", "ISOLATION LEVEL READ COMMITTED", "ISOLATION LEVEL REPEATABLE READ", "READ WRITE":
+			// Every transaction reads one snapshot, which is at least as strict.
+		case "":
+			return nil, fmt.Errorf("unexpected %q in BEGIN", p.cur.Literal)
+		default:
+			return nil, fmt.Errorf("transaction mode %s is not supported", m)
+		}
+		if p.curTokenIs(token.TOKEN_COMMA) {
+			p.nextToken()
+		}
+	}
 	return &ast.BeginStmt{}, nil
 }
 
 // parseCommit parses: COMMIT
 func (p *Parser) parseCommit() (*ast.CommitStmt, error) {
 	p.nextToken() // consume COMMIT
+	p.skipTransactionWord()
 	return &ast.CommitStmt{}, nil
 }
 
 // parseRollback parses: ROLLBACK
 func (p *Parser) parseRollback() (*ast.RollbackStmt, error) {
 	p.nextToken() // consume ROLLBACK
+	p.skipTransactionWord()
 	return &ast.RollbackStmt{}, nil
 }
 
@@ -3498,6 +3691,18 @@ func (p *Parser) parseCastExpression() (ast.Expression, error) {
 		targetType = catalog.TypeBool
 	case token.TOKEN_TIMESTAMP:
 		targetType = catalog.TypeTimestamp
+	case token.TOKEN_DATE:
+		targetType = catalog.TypeDate
+	case token.TOKEN_JSON_TYPE:
+		targetType = catalog.TypeJSON
+	case token.TOKEN_IDENT:
+		if err := p.parseFloatType(); err != nil {
+			return nil, err
+		}
+		if err := p.expect(token.TOKEN_RPAREN); err != nil {
+			return nil, err
+		}
+		return &ast.CastExpr{Expr: expr, TargetType: catalog.TypeFloat64}, nil
 	default:
 		return nil, fmt.Errorf("unsupported CAST target type: %v", p.cur.Literal)
 	}
@@ -3858,6 +4063,33 @@ func (p *Parser) parseAnalyze() (ast.Statement, error) {
 	return stmt, nil
 }
 
+// parseVacuum parses VACUUM [FULL] [table] statement for MVCC garbage
+// collection.
+// VACUUM             - vacuums all tables
+// VACUUM table       - vacuums a specific table
+// VACUUM FULL [table] - more aggressive compaction
+func (p *Parser) parseVacuum() (ast.Statement, error) {
+	p.nextToken() // consume VACUUM
+
+	stmt := &ast.VacuumStmt{}
+
+	if p.curTokenIs(token.TOKEN_FULL) {
+		stmt.Full = true
+		p.nextToken() // consume FULL
+	}
+
+	// Check if a table name is provided
+	if p.isIdentifierOrContextualKeyword() && !p.curTokenIs(token.TOKEN_SEMICOLON) && !p.curTokenIs(token.TOKEN_EOF) {
+		tableName, err := p.parseIdentifier()
+		if err != nil {
+			return nil, fmt.Errorf("error parsing table name: %w", err)
+		}
+		stmt.TableName = tableName
+	}
+
+	return stmt, nil
+}
+
 // parseCaseExpression parses CASE WHEN expressions.
 // Supports both:
 //   - Simple CASE: CASE expr WHEN val1 THEN res1 [WHEN val2 THEN res2...] [ELSE default] END
@@ -3990,12 +4222,6 @@ func (p *Parser) parseOverClause() (*ast.WindowSpec, error) {
 				p.nextToken()
 			}
 
-			// Check for NULLS FIRST/LAST
-			if p.curTokenIs(token.TOKEN_NULL) && p.peek.Literal == "S" {
-				// This would be NULLS FIRST/LAST - not yet implemented, skip
-				_ = true // placeholder to avoid empty branch
-			}
-
 			spec.OrderBy = append(spec.OrderBy, orderCol)
 
 			if !p.curTokenIs(token.TOKEN_COMMA) {
@@ -4098,7 +4324,7 @@ func (p *Parser) parsePrepare() (*ast.PrepareStmt, error) {
 	}
 
 	// Parse the statement
-	stmt, err := p.Parse()
+	stmt, err := p.parseStatement()
 	if err != nil {
 		return nil, err
 	}
@@ -5260,6 +5486,10 @@ func (p *Parser) parsePLDataType() (catalog.DataType, error) {
 		// Also check for identifier-style types
 		if p.curTokenIs(token.TOKEN_IDENT) {
 			typeName := strings.ToUpper(p.cur.Literal)
+			switch typeName {
+			case "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC":
+				return catalog.TypeFloat64, p.parseFloatType()
+			}
 			p.nextToken()
 			switch typeName {
 			case "INTEGER", "INT4":
@@ -6158,7 +6388,7 @@ func (p *Parser) parsePLSQL() (*ast.PLSQL, error) {
 	stmt := &ast.PLSQL{}
 
 	// Parse the SQL statement
-	sqlStmt, err := p.Parse()
+	sqlStmt, err := p.parseStatement()
 	if err != nil {
 		return nil, fmt.Errorf("error parsing embedded SQL: %v", err)
 	}

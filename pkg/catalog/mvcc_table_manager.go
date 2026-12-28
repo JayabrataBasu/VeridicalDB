@@ -1,7 +1,10 @@
 package catalog
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
@@ -23,6 +26,46 @@ func NewMVCCTableManager(tm *TableManager, txnMgr *txn.Manager, txnLogger *wal.T
 		txnMgr:    txnMgr,
 		txnLogger: txnLogger,
 	}
+}
+
+// ForDatabase returns a manager over the same tables and transactions that
+// resolves table names in another database.
+func (m *MVCCTableManager) ForDatabase(database string) *MVCCTableManager {
+	return &MVCCTableManager{tm: m.tm.ForDatabase(database), txnMgr: m.txnMgr, txnLogger: m.txnLogger}
+}
+
+// LockSchema keeps table definitions from changing while a statement runs. A
+// statement that changes them must ask for exclusive access: another one that
+// read a definition just before would go on to write rows in the old layout, or
+// miss a new index. It returns the function that releases the lock.
+func (m *MVCCTableManager) LockSchema(exclusive bool) (unlock func()) {
+	if exclusive {
+		m.tm.schemaMu.Lock()
+		return m.tm.schemaMu.Unlock
+	}
+	m.tm.schemaMu.RLock()
+	return m.tm.schemaMu.RUnlock
+}
+
+// LockVacuum allows one VACUUM at a time. Two could both find the same dead
+// slot, and the second free it after a new row had been put there.
+func (m *MVCCTableManager) LockVacuum() (unlock func()) {
+	m.tm.vacuumMu.Lock()
+	return m.tm.vacuumMu.Unlock
+}
+
+// LockInserts allows one transaction at a time to check a table for duplicates
+// and then add a row to it. It returns the function that releases the lock.
+func (m *MVCCTableManager) LockInserts(meta *TableMeta) (unlock func()) {
+	mu, _ := m.tm.insertMu.LoadOrStore(meta.StorageName(), new(sync.Mutex))
+	mu.(*sync.Mutex).Lock()
+	return mu.(*sync.Mutex).Unlock
+}
+
+// SetScanObserver sets a function to call after every scan with the number of
+// rows it read. It must be set before the first scan.
+func (m *MVCCTableManager) SetScanObserver(onScan func(rows int64)) {
+	m.tm.onScan = onScan
 }
 
 // TableManager returns the underlying table manager for non-MVCC operations.
@@ -73,7 +116,7 @@ func (m *MVCCTableManager) Insert(tableName string, values []Value, tx *txn.Tran
 	}
 
 	// Encode the row data
-	rowData, err := EncodeRow(meta.Schema, values)
+	rowData, err := meta.EncodeRow(values)
 	if err != nil {
 		return storage.RID{}, fmt.Errorf("encode row: %w", err)
 	}
@@ -87,19 +130,34 @@ func (m *MVCCTableManager) Insert(tableName string, values []Value, tx *txn.Tran
 	// Wrap with MVCC header
 	mvccData := txn.WrapWithMVCC(header, rowData)
 
-	// Insert into storage
-	rid, err := m.tm.storage.Insert(tableName, mvccData)
-	if err != nil {
-		return storage.RID{}, err
-	}
-
-	// Log to WAL
+	// Insert into storage. The WAL record is logged and durably flushed
+	// from within beforeFlush, once the real (page, slot) are known but
+	// before the page itself is fsynced — so the on-disk page never
+	// reflects a write whose WAL record isn't already durable. See
+	// AUDIT_2026-10.md finding S3: this used to write+fsync the page
+	// first and log the WAL record after, inverting the write-ahead
+	// invariant.
+	file := meta.StorageName()
+	var rid storage.RID
+	var err2 error
 	if m.txnLogger != nil {
-		if _, err := m.txnLogger.LogInsert(tx.ID, tableName, rid.Page, rid.Slot, mvccData); err != nil {
-			return storage.RID{}, fmt.Errorf("log insert: %w", err)
-		}
+		rid, err2 = m.tm.storage.InsertWithWAL(file, mvccData, func(pageID uint32, slot int) (wal.LSN, error) {
+			lsn, err := m.txnLogger.LogInsert(tx.ID, file, pageID, uint16(slot), mvccData)
+			if err != nil {
+				return wal.InvalidLSN, fmt.Errorf("log insert: %w", err)
+			}
+			if err := m.txnLogger.WAL().Flush(); err != nil {
+				return wal.InvalidLSN, fmt.Errorf("flush wal: %w", err)
+			}
+			return lsn, nil
+		})
+	} else {
+		rid, err2 = m.tm.storage.Insert(file, mvccData)
 	}
-
+	if err2 != nil {
+		return storage.RID{}, err2
+	}
+	tx.Writes = append(tx.Writes, txn.Write{Table: rid.Table, Page: rid.Page, Slot: rid.Slot, Insert: true})
 	return rid, nil
 }
 
@@ -111,6 +169,7 @@ func (m *MVCCTableManager) FetchWithMVCC(tableName string, rid storage.RID) (*MV
 	}
 
 	// Fetch raw data from storage
+	rid.Table = meta.StorageName()
 	data, err := m.tm.storage.Fetch(rid)
 	if err != nil {
 		return nil, err
@@ -123,7 +182,7 @@ func (m *MVCCTableManager) FetchWithMVCC(tableName string, rid storage.RID) (*MV
 	}
 
 	// Decode row values
-	values, err := DecodeRow(meta.Schema, rowData)
+	values, err := meta.DecodeRow(rowData)
 	if err != nil {
 		return nil, fmt.Errorf("decode row: %w", err)
 	}
@@ -135,113 +194,201 @@ func (m *MVCCTableManager) FetchWithMVCC(tableName string, rid storage.RID) (*MV
 	}, nil
 }
 
+// errRowGone means another transaction committed a delete or update of a row
+// this transaction can still see.
+var errRowGone = errors.New("cannot modify tuple: already modified")
+
 // MarkDeleted sets the XMax on a tuple to mark it as deleted.
 // This is called during DELETE and UPDATE operations.
+//
+// Checking that the row may be changed and changing it are one step under the
+// table's lock, so of two transactions that race for a row only one succeeds.
+// See AUDIT_2026-10.md finding S2.
 func (m *MVCCTableManager) MarkDeleted(rid storage.RID, tx *txn.Transaction) error {
-	// Fetch the current data
-	oldData, err := m.tm.storage.Fetch(rid)
-	if err != nil {
-		return err
-	}
-
-	// Make a copy for logging old state
-	originalData := make([]byte, len(oldData))
-	copy(originalData, oldData)
-
-	// Check if we can modify this tuple
-	header, _, err := txn.UnwrapMVCC(oldData)
-	if err != nil {
-		return err
-	}
-
-	canMod, err := txn.CanModify(header, tx.ID, m.txnMgr)
-	if err != nil {
-		return err
-	}
-	if !canMod {
-		return fmt.Errorf("cannot modify tuple: already modified")
-	}
-
-	// Update XMax in the data (in place in oldData slice)
-	if err := txn.SetXMax(oldData, tx.ID); err != nil {
-		return err
-	}
-
-	// Write back to storage
-	// We need to use a low-level update that writes the data back
-	if err := m.tm.storage.Update(rid, oldData); err != nil {
-		return err
-	}
-
-	// Log to WAL
-	if m.txnLogger != nil {
-		if _, err := m.txnLogger.LogUpdate(tx.ID, rid.Table, rid.Page, rid.Slot, originalData, oldData); err != nil {
-			return fmt.Errorf("log update: %w", err)
+	mark := len(tx.Writes)
+	err := m.setXMax(rid.Table, rid.Page, []uint16{rid.Slot}, tx, func(slot uint16, h *txn.MVCCHeader) (txn.TxID, bool, error) {
+		canMod, err := txn.CanModify(h, tx.ID, m.txnMgr)
+		if err != nil {
+			return 0, false, err
 		}
+		if !canMod {
+			return 0, false, errRowGone
+		}
+		tx.Writes = append(tx.Writes, txn.Write{Table: rid.Table, Page: rid.Page, Slot: slot, OldXMax: h.XMax})
+		return tx.ID, true, nil
+	})
+	if err != nil {
+		tx.Writes = tx.Writes[:mark]
 	}
+	return err
+}
 
+// TruncateTable deletes every row visible to the transaction and returns how
+// many there were. It is a DELETE that writes each page once, so like DELETE it
+// can be rolled back and leaves the space for VACUUM.
+func (m *MVCCTableManager) TruncateTable(tableName string, tx *txn.Transaction) (int, error) {
+	meta, err := m.tm.catalog.GetTable(tableName)
+	if err != nil {
+		return 0, err
+	}
+	file := meta.StorageName()
+	pages, err := m.tm.storage.PageCount(file)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for page := uint32(0); page < pages; page++ {
+		mark := len(tx.Writes)
+		err := m.setXMax(file, page, nil, tx, func(slot uint16, h *txn.MVCCHeader) (txn.TxID, bool, error) {
+			if !txn.IsVisible(h, tx.Snapshot, m.txnMgr, tx.ID) {
+				return 0, false, nil
+			}
+			canMod, err := txn.CanModify(h, tx.ID, m.txnMgr)
+			if err != nil {
+				return 0, false, err
+			}
+			if !canMod {
+				return 0, false, errRowGone
+			}
+			tx.Writes = append(tx.Writes, txn.Write{Table: file, Page: page, Slot: slot, OldXMax: h.XMax})
+			return tx.ID, true, nil
+		})
+		if err != nil {
+			tx.Writes = tx.Writes[:mark]
+			return total, err
+		}
+		total += len(tx.Writes) - mark
+	}
+	return total, nil
+}
+
+// setXMax changes the XMax of tuples on one page. For each slot (all if nil),
+// choose gets the tuple's header and returns the new XMax and whether to set
+// it. The change is durably logged before the page is written; see
+// AUDIT_2026-10.md finding S3.
+func (m *MVCCTableManager) setXMax(file string, page uint32, slots []uint16, tx *txn.Transaction, choose func(slot uint16, h *txn.MVCCHeader) (txn.TxID, bool, error)) error {
+	var last wal.LSN
+	change := func(slot uint16, old []byte) ([]byte, error) {
+		header, _, err := txn.UnwrapMVCC(old)
+		if err != nil {
+			return nil, err
+		}
+		xmax, set, err := choose(slot, header)
+		if err != nil || !set {
+			return nil, err
+		}
+		data := bytes.Clone(old)
+		if err := txn.SetXMax(data, xmax); err != nil {
+			return nil, err
+		}
+		if m.txnLogger != nil {
+			if last, err = m.txnLogger.LogUpdate(tx.ID, file, page, slot, old, data); err != nil {
+				return nil, fmt.Errorf("log update: %w", err)
+			}
+		}
+		return data, nil
+	}
+	if m.txnLogger == nil {
+		return m.tm.storage.UpdateTuples(file, page, slots, change, nil)
+	}
+	return m.tm.storage.UpdateTuples(file, page, slots, change, func() (wal.LSN, error) {
+		if err := m.txnLogger.WAL().Flush(); err != nil {
+			return wal.InvalidLSN, fmt.Errorf("flush wal: %w", err)
+		}
+		return last, nil
+	})
+}
+
+// BeginStatement marks the start of a statement, so that EndStatement can undo
+// it. Statements nest: a trigger's run inside the one that fired it.
+func (m *MVCCTableManager) BeginStatement(tx *txn.Transaction) int {
+	tx.Statements++
+	return len(tx.Writes)
+}
+
+// EndStatement ends the statement begun at mark. If it failed, its changes are
+// undone, leaving the rest of the transaction as it was.
+func (m *MVCCTableManager) EndStatement(tx *txn.Transaction, mark int, failed bool) error {
+	tx.Statements--
+	if failed {
+		for i := len(tx.Writes) - 1; i >= mark; i-- {
+			w := tx.Writes[i]
+			// An inserted row is hidden by having this transaction delete it.
+			xmax := w.OldXMax
+			if w.Insert {
+				xmax = tx.ID
+			}
+			err := m.setXMax(w.Table, w.Page, []uint16{w.Slot}, tx, func(uint16, *txn.MVCCHeader) (txn.TxID, bool, error) {
+				return xmax, true, nil
+			})
+			if err != nil && !errors.Is(err, storage.ErrTableFileMissing) {
+				return fmt.Errorf("undo statement: %w", err)
+			}
+		}
+		tx.Writes = tx.Writes[:mark]
+	}
+	if tx.Statements == 0 {
+		tx.Writes = nil // no enclosing statement can need them
+	}
 	return nil
 }
 
 // Scan iterates over all tuples in a table, calling fn for each visible tuple.
 // Only tuples visible to the given transaction are passed to fn.
 func (m *MVCCTableManager) Scan(tableName string, tx *txn.Transaction, fn func(*MVCCRow) (bool, error)) error {
+	return m.scan(tableName, func(h *txn.MVCCHeader) bool {
+		return txn.IsVisible(h, tx.Snapshot, m.txnMgr, tx.ID)
+	}, fn)
+}
+
+// ScanVersions calls fn for every stored row version except those whose insert
+// was rolled back. An index needs all of these: a deleted version may still be
+// visible to an older snapshot, and its delete may be rolled back.
+func (m *MVCCTableManager) ScanVersions(tableName string, fn func(*MVCCRow) (bool, error)) error {
+	return m.scan(tableName, func(h *txn.MVCCHeader) bool {
+		return m.txnMgr.GetState(h.XMin) != txn.TxAborted
+	}, fn)
+}
+
+func (m *MVCCTableManager) scan(tableName string, include func(*txn.MVCCHeader) bool, fn func(*MVCCRow) (bool, error)) error {
 	meta, err := m.tm.catalog.GetTable(tableName)
 	if err != nil {
 		return err
 	}
-
-	// Iterate over all slots in the table
-	// This is the same scanning logic as before, but now we check visibility
-	return m.scanAllTuples(tableName, meta.Schema, tx, fn)
-}
-
-// scanAllTuples iterates through all tuples and filters by visibility.
-func (m *MVCCTableManager) scanAllTuples(tableName string, schema *Schema, tx *txn.Transaction, fn func(*MVCCRow) (bool, error)) error {
-	for pageID := uint32(0); pageID < 10000; pageID++ {
-		foundAny := false
-		for slotID := uint16(0); slotID < 1000; slotID++ {
-			rid := storage.RID{Table: tableName, Page: pageID, Slot: slotID}
-
-			data, err := m.tm.storage.Fetch(rid)
+	file := meta.StorageName()
+	pages, err := m.tm.storage.PageCount(file)
+	if err != nil {
+		return err
+	}
+	var read int64
+	defer func() {
+		if m.tm.onScan != nil && read > 0 {
+			m.tm.onScan(read)
+		}
+	}()
+	for page := uint32(0); page < pages; page++ {
+		tuples, err := m.tm.storage.ReadTuples(file, page)
+		if err != nil {
+			return err
+		}
+		for _, tuple := range tuples {
+			header, rowData, err := txn.UnwrapMVCC(tuple.Data)
 			if err != nil {
-				errStr := err.Error()
-				if contains(errStr, "invalid slot") {
-					break // No more slots on this page
-				}
-				if contains(errStr, "slot empty") {
-					foundAny = true
-					continue // Deleted slot, skip
-				}
+				return fmt.Errorf("table %s, page %d, slot %d: %w", meta.Name, page, tuple.Slot, err)
+			}
+			if !include(header) {
 				continue
 			}
-
-			foundAny = true
-
-			// Extract MVCC header
-			header, rowData, err := txn.UnwrapMVCC(data)
+			values, err := meta.DecodeRow(rowData)
 			if err != nil {
-				continue // Skip malformed tuples
+				return fmt.Errorf("table %s, page %d, slot %d: %w", meta.Name, page, tuple.Slot, err)
 			}
-
-			// Check visibility
-			if !txn.IsVisible(header, tx.Snapshot, m.txnMgr, tx.ID) {
-				continue // Not visible to this transaction
-			}
-
-			// Decode row
-			values, err := DecodeRow(schema, rowData)
-			if err != nil {
-				continue // Skip malformed rows
-			}
-
-			row := &MVCCRow{
-				RID:    rid,
+			read++
+			cont, err := fn(&MVCCRow{
+				RID:    storage.RID{Table: file, Page: page, Slot: tuple.Slot},
 				Header: header,
 				Values: values,
-			}
-
-			cont, err := fn(row)
+			})
 			if err != nil {
 				return err
 			}
@@ -249,27 +396,8 @@ func (m *MVCCTableManager) scanAllTuples(tableName string, schema *Schema, tx *t
 				return nil
 			}
 		}
-
-		if !foundAny {
-			return nil // No more pages
-		}
 	}
-
 	return nil
-}
-
-// contains is a helper to check if a string contains a substring.
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsImpl(s, substr))
-}
-
-func containsImpl(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
 
 // CreateTable delegates to the underlying TableManager.
@@ -284,7 +412,7 @@ func (m *MVCCTableManager) CreateTableWithStorage(name string, cols []Column, fo
 
 // DropTable delegates to the underlying TableManager.
 func (m *MVCCTableManager) DropTable(name string) error {
-	return m.tm.catalog.DropTable(name)
+	return m.tm.DropTable(name)
 }
 
 // ListTables delegates to the underlying TableManager.
@@ -307,17 +435,7 @@ func (m *MVCCTableManager) GetTableMeta(name string) (*TableMeta, error) {
 	return m.tm.GetTableMeta(name)
 }
 
-// UpdateTableMeta updates table metadata (for ALTER TABLE operations).
-func (m *MVCCTableManager) UpdateTableMeta(meta *TableMeta) error {
-	return m.tm.UpdateTableMeta(meta)
-}
-
-// RenameTable renames a table.
-func (m *MVCCTableManager) RenameTable(oldName, newName string) error {
-	return m.tm.RenameTable(oldName, newName)
-}
-
-// TruncateTable removes all rows from a table.
-func (m *MVCCTableManager) TruncateTable(tableName string) (int, error) {
-	return m.tm.TruncateTable(tableName)
+// AlterTable changes a table's metadata; see Catalog.AlterTable.
+func (m *MVCCTableManager) AlterTable(name string, change func(*TableMeta) error) (*TableMeta, error) {
+	return m.tm.AlterTable(name, change)
 }

@@ -34,7 +34,7 @@ func TestBuildSystemCatalogIncludesShardMetricsProvider(t *testing.T) {
 	session := exec.NewSession(mtm)
 	session.SetShardMetricsProvider(stubMetricsProvider{output: "veridicaldb_shard_queries_total 7"})
 
-	app := New(session)
+	app := New(session, nil)
 	sc := buildSystemCatalog(app)
 	if sc == nil {
 		t.Fatal("expected system catalog")

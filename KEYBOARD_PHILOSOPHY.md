@@ -1,5 +1,19 @@
 # Keyboard Philosophy & Designs
 
+> **Status: design spec, not current behavior.** This document describes the
+> intended keyboard model for the TUI. Core navigation (arrow keys / `h/j/k/l`
+> where wired, `Tab`/`Shift+Tab`, `Ctrl+Enter` execute, `Esc`/`Enter`, `?` help)
+> is implemented today as hardcoded per-screen key handlers in
+> `internal/tui/screens/*.go`. The following are **not implemented**: vim
+> `gg`/`G`/`Ctrl+D`/`Ctrl+U` navigation, `Alt+1-4` screen jumps, `:` command
+> mode (`:set`, `:help`, `:status`, `:config`), chord bindings, macro
+> recording, and — most importantly — the remappable-keybindings system
+> described under "Implementation Notes" below. There is no
+> `~/.veridicaldb/keybindings.yaml` loader anywhere in the code; the TUI's own
+> help overlay (`internal/tui/screens/help_overlay.go`) currently advertises
+> this file and a `:set keybindings=vim` command that do not exist — that is a
+> bug to fix (see `2026roadmap.md`), not a feature to document as live here.
+
 VeridicalDB follows a comprehensive keyboard-driven philosophy to maximize efficiency and accessibility for database administrators and developers working in the terminal.
 
 ## Core Principles
@@ -174,7 +188,9 @@ The status bar shows available keys for current context:
 
 ## Implementation Notes
 
-- All bindings are remappable via config file
+**Not yet built** — this section is the target design, not current behavior:
+
+- All bindings remappable via config file
 - Custom keybindings supported in `~/.veridicaldb/keybindings.yaml`
 - Profile-based presets (vi, emacs, default)
 - Conflict detection and warnings during startup

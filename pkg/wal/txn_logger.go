@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 )
@@ -14,6 +15,10 @@ type TxnLogger struct {
 	mu     sync.Mutex
 	wal    *WAL
 	txnMgr *txn.Manager
+
+	// finishing is read-locked while a transaction ends, so that a checkpoint
+	// never finds a COMMIT in the log that the manager has yet to record.
+	finishing sync.RWMutex
 
 	// prevLSN tracks the previous LSN for each transaction (for undo chain)
 	prevLSN map[txn.TxID]LSN
@@ -66,6 +71,9 @@ func (tl *TxnLogger) Begin() (*txn.Transaction, error) {
 // Commit commits a transaction with WAL durability.
 // The COMMIT record is written and flushed to disk before returning.
 func (tl *TxnLogger) Commit(txid txn.TxID) error {
+	tl.finishing.RLock()
+	defer tl.finishing.RUnlock()
+
 	tl.mu.Lock()
 	prevLSN, logged := tl.prevLSN[txid]
 	delete(tl.prevLSN, txid)
@@ -83,6 +91,7 @@ func (tl *TxnLogger) Commit(txid txn.TxID) error {
 		TxID:    uint64(txid),
 		Type:    RecordCommit,
 		PrevLSN: prevLSN,
+		Data:    binary.LittleEndian.AppendUint64(nil, uint64(time.Now().UnixNano())),
 	}
 
 	// AppendAndFlush ensures the commit record is on disk before we return
@@ -249,4 +258,13 @@ func (tl *TxnLogger) GetActiveTransactions() []txn.TxID {
 		active = append(active, txid)
 	}
 	return active
+}
+
+// CommitTime returns when the transaction of a COMMIT record committed. Records
+// from older versions do not say.
+func (r *Record) CommitTime() (time.Time, bool) {
+	if r.Type != RecordCommit || len(r.Data) != 8 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, int64(binary.LittleEndian.Uint64(r.Data))), true
 }

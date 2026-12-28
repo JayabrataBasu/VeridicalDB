@@ -120,6 +120,8 @@ const (
 // MessageReader reads PostgreSQL protocol messages from a connection.
 type MessageReader struct {
 	r io.Reader
+
+	onStart func() // if set, called once a message has begun to arrive
 }
 
 // NewMessageReader creates a new message reader.
@@ -157,6 +159,9 @@ func (mr *MessageReader) ReadMessage() (byte, []byte, error) {
 		return 0, nil, err
 	}
 	msgType := typeBuf[0]
+	if mr.onStart != nil {
+		mr.onStart()
+	}
 
 	// Read 4-byte length
 	lenBuf := make([]byte, 4)

@@ -503,6 +503,13 @@ func (pl *PLInterpreter) evalBinaryExpr(expr *ast.BinaryExpr) (catalog.Value, er
 	}
 
 	switch expr.Op {
+	case token.TOKEN_PLUS, token.TOKEN_MINUS, token.TOKEN_STAR, token.TOKEN_SLASH:
+		if left.Type == catalog.TypeFloat64 || right.Type == catalog.TypeFloat64 {
+			return evalArithmetic(left, right, expr.Op)
+		}
+	}
+
+	switch expr.Op {
 	case token.TOKEN_PLUS:
 		return pl.addValues(left, right)
 	case token.TOKEN_MINUS:

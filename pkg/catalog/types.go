@@ -2,7 +2,9 @@
 package catalog
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -187,6 +189,24 @@ func (v Value) String() string {
 	}
 }
 
+// number returns the value of any numeric type as a float.
+func (v Value) number() (n float64, isInt, ok bool) {
+	switch v.Type {
+	case TypeInt32, TypeInt64:
+		return float64(v.integer()), true, true
+	case TypeFloat64:
+		return v.Float64, false, true
+	}
+	return 0, false, false
+}
+
+func (v Value) integer() int64 {
+	if v.Type == TypeInt32 {
+		return int64(v.Int32)
+	}
+	return v.Int64
+}
+
 // Compare compares two values. Returns -1 if v < other, 0 if v == other, 1 if v > other.
 func (v Value) Compare(other Value) int {
 	if v.IsNull && other.IsNull {
@@ -199,8 +219,15 @@ func (v Value) Compare(other Value) int {
 		return 1
 	}
 	if v.Type != other.Type {
-		// Fallback: compare types? Or just return mismatch?
-		// For now, assume types match or are compatible.
+		a, aIsInt, aOK := v.number()
+		b, bIsInt, bOK := other.number()
+		if aIsInt && bIsInt { // exactly, not as floats
+			return cmp.Compare(v.integer(), other.integer())
+		}
+		if aOK && bOK {
+			return cmp.Compare(a, b)
+		}
+		// Otherwise the order is arbitrary but consistent.
 		if v.Type < other.Type {
 			return -1
 		}
@@ -298,6 +325,33 @@ type ForeignKey struct {
 type Schema struct {
 	Columns     []Column
 	ForeignKeys []ForeignKey
+
+	names map[string]int // see AddName
+}
+
+// AddName makes column i known by another name, such as "table.column". The
+// first column to get a name keeps it.
+func (s *Schema) AddName(name string, i int) {
+	if s.names == nil {
+		s.names = make(map[string]int)
+	}
+	for _, n := range []string{name, strings.ToUpper(name)} {
+		if _, taken := s.names[n]; !taken {
+			s.names[n] = i
+		}
+	}
+}
+
+// Join returns a schema for the rows of s followed by those of right.
+func (s *Schema) Join(right *Schema) *Schema {
+	joined := &Schema{Columns: append(slices.Clone(s.Columns), right.Columns...)}
+	for name, i := range s.names {
+		joined.AddName(name, i)
+	}
+	for name, i := range right.names {
+		joined.AddName(name, len(s.Columns)+i)
+	}
+	return joined
 }
 
 // NewSchema creates a schema from a slice of columns.
@@ -313,7 +367,13 @@ func NewSchema(cols []Column) *Schema {
 
 // ColumnByName finds a column by name (case-insensitive).
 func (s *Schema) ColumnByName(name string) (*Column, int) {
+	if i, ok := s.names[name]; ok {
+		return &s.Columns[i], i
+	}
 	nameUpper := strings.ToUpper(name)
+	if i, ok := s.names[nameUpper]; ok {
+		return &s.Columns[i], i
+	}
 	for i, c := range s.Columns {
 		if strings.ToUpper(c.Name) == nameUpper {
 			return &s.Columns[i], i

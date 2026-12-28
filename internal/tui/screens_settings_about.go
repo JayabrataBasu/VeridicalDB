@@ -91,8 +91,6 @@ func (s *SettingsScreen) View() string {
 	buf.WriteString("\n")
 	buf.WriteString(contentStyle.Render("Use Ctrl+T anywhere to cycle theme quickly"))
 	buf.WriteString("\n")
-	buf.WriteString(contentStyle.Render("Use Ctrl+B to toggle sidebar"))
-	buf.WriteString("\n")
 	buf.WriteString(helpStyle.Render("Esc/q Return to menu"))
 
 	return buf.String()
@@ -149,7 +147,8 @@ func (a *AboutScreen) View() string {
 
 	contentStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(muted)).
-		Padding(0, 2)
+		Padding(0, 2).
+		Width(max(20, min(a.app.width, 120)))
 
 	highlightStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(highlight)).

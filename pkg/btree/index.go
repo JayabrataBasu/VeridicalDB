@@ -7,12 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 )
+
+// CleanMarkerFile exists only while the index files are closed and complete.
+const CleanMarkerFile = "indexes.clean"
 
 // Index metadata errors
 var (
@@ -31,7 +37,8 @@ const (
 	// Future: IndexTypeHash, IndexTypeGist, etc.
 )
 
-// IndexMeta holds metadata about an index.
+// IndexMeta holds metadata about an index. Name and TableName are qualified by
+// database; see catalog.Qualify.
 type IndexMeta struct {
 	Name      string    `json:"name"`       // Index name (unique within database)
 	TableName string    `json:"table_name"` // Table being indexed
@@ -137,21 +144,9 @@ func (im *IndexManager) CreateIndex(meta IndexMeta) error {
 	}
 
 	// Create the pager for this index
-	pager, err := storage.OpenPager(im.dataDir, fmt.Sprintf("idx_%s.db", meta.Name), im.pageSize)
+	pager, bt, err := im.createTree(meta.Name)
 	if err != nil {
-		return fmt.Errorf("create index pager: %w", err)
-	}
-
-	// Create the B+ tree (InvalidPageID signals new tree)
-	bt, err := New(Config{
-		Pager:      pager,
-		PageSize:   im.pageSize,
-		Unique:     meta.Unique,
-		RootPageID: InvalidPageID,
-	})
-	if err != nil {
-		_ = pager.Close()
-		return fmt.Errorf("create btree: %w", err)
+		return err
 	}
 
 	meta.RootPage = bt.RootPage()
@@ -167,6 +162,109 @@ func (im *IndexManager) CreateIndex(meta IndexMeta) error {
 	}
 
 	return nil
+}
+
+// createTree creates an empty tree in the index's file, replacing its contents.
+func (im *IndexManager) createTree(name string) (*storage.Pager, *BTree, error) {
+	pager, err := im.openPager(name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create index pager: %w", err)
+	}
+	if err := pager.Truncate(); err != nil {
+		_ = pager.Close()
+		return nil, nil, fmt.Errorf("empty index file: %w", err)
+	}
+	// InvalidPageID signals a new tree. Entries include their RID, so each is
+	// unique in the tree even when the keys are not.
+	bt, err := New(Config{Pager: pager, PageSize: im.pageSize, Unique: true, RootPageID: InvalidPageID})
+	if err != nil {
+		_ = pager.Close()
+		return nil, nil, fmt.Errorf("create btree: %w", err)
+	}
+	return pager, bt, nil
+}
+
+// openPager opens an index file. Its writes are not synced one by one: indexes
+// left by a crash are rebuilt, and Close syncs the rest.
+func (im *IndexManager) openPager(name string) (*storage.Pager, error) {
+	pager, err := storage.OpenPager(im.dataDir, filepath.Base(im.indexFilePath(name)), im.pageSize)
+	if err != nil {
+		return nil, err
+	}
+	pager.DisableSync()
+	return pager, nil
+}
+
+// TakeClean reports whether the indexes were closed cleanly, and clears that
+// state. If it returns false they may not match their tables, and must be
+// rebuilt. Call it once, before using them.
+func (im *IndexManager) TakeClean() (bool, error) {
+	err := os.Remove(filepath.Join(im.dataDir, CleanMarkerFile))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Reset removes every entry of an index.
+func (im *IndexManager) Reset(name string) error {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+
+	meta, ok := im.indexes[name]
+	if !ok {
+		return ErrIndexNotFound
+	}
+	if pager, ok := im.pagers[name]; ok {
+		_ = pager.Close()
+		delete(im.pagers, name)
+		delete(im.btrees, name)
+	}
+	pager, bt, err := im.createTree(name)
+	if err != nil {
+		return err
+	}
+	im.pagers[name], im.btrees[name] = pager, bt
+	updated := *meta
+	updated.RootPage = bt.RootPage()
+	im.indexes[name] = &updated
+	return im.saveIndexesLocked()
+}
+
+// RenameTable moves a table's indexes to its new name.
+func (im *IndexManager) RenameTable(oldName, newName string) error {
+	return im.updateTable(oldName, func(meta *IndexMeta) { meta.TableName = newName })
+}
+
+// RenameColumn updates a table's indexes after one of its columns is renamed.
+func (im *IndexManager) RenameColumn(table, oldName, newName string) error {
+	return im.updateTable(table, func(meta *IndexMeta) {
+		for i, col := range meta.Columns {
+			if strings.EqualFold(col, oldName) {
+				meta.Columns[i] = newName
+			}
+		}
+	})
+}
+
+func (im *IndexManager) updateTable(table string, change func(*IndexMeta)) error {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	changed := false
+	for name, meta := range im.indexes {
+		if meta.TableName != table {
+			continue
+		}
+		updated := *meta // callers may be reading the old one
+		updated.Columns = slices.Clone(meta.Columns)
+		change(&updated)
+		im.indexes[name] = &updated
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return im.saveIndexesLocked()
 }
 
 // DropIndex removes an index.
@@ -244,7 +342,7 @@ func (im *IndexManager) GetBTree(name string) (*BTree, error) {
 	}
 
 	// Open the pager
-	pager, err := storage.OpenPager(im.dataDir, fmt.Sprintf("idx_%s.db", name), im.pageSize)
+	pager, err := im.openPager(name)
 	if err != nil {
 		return nil, fmt.Errorf("open index pager: %w", err)
 	}
@@ -253,7 +351,7 @@ func (im *IndexManager) GetBTree(name string) (*BTree, error) {
 	bt, err := New(Config{
 		Pager:      pager,
 		PageSize:   im.pageSize,
-		Unique:     idx.Unique,
+		Unique:     true,
 		RootPageID: idx.RootPage,
 	})
 	if err != nil {
@@ -267,120 +365,162 @@ func (im *IndexManager) GetBTree(name string) (*BTree, error) {
 	return bt, nil
 }
 
-// Insert inserts a key-RID pair into an index.
+// Insert adds an entry, or returns ErrDuplicateKey if the index is unique and
+// has any entry for the key. Use AddEntry where old entries may remain.
 func (im *IndexManager) Insert(indexName string, key []byte, rid storage.RID) error {
-	bt, err := im.GetBTree(indexName)
+	meta, err := im.GetIndex(indexName)
 	if err != nil {
 		return err
 	}
-	return bt.Insert(key, rid)
+	if meta.Unique {
+		switch _, err := im.SearchAll(indexName, key); {
+		case err == nil:
+			return ErrDuplicateKey
+		case !errors.Is(err, ErrKeyNotFound):
+			return err
+		}
+	}
+	return im.AddEntry(indexName, key, rid)
 }
 
-// Delete removes a key from an index.
-func (im *IndexManager) Delete(indexName string, key []byte) error {
+// AddEntry adds an entry without checking uniqueness. An index keeps entries
+// for deleted rows until VACUUM removes them, since older snapshots may still
+// need them, so whether a key is taken depends on the rows it points to.
+// Adding an entry that exists does nothing.
+func (im *IndexManager) AddEntry(indexName string, key []byte, rid storage.RID) error {
+	if len(key) == 0 {
+		return ErrEmptyKey
+	}
 	bt, err := im.GetBTree(indexName)
 	if err != nil {
 		return err
 	}
-	return bt.Delete(key)
+	if err := bt.Insert(entryKey(key, rid), rid); !errors.Is(err, ErrDuplicateKey) {
+		return err
+	}
+	return nil
+}
+
+// RemoveEntry removes one entry. Removing one that is absent does nothing.
+func (im *IndexManager) RemoveEntry(indexName string, key []byte, rid storage.RID) error {
+	bt, err := im.GetBTree(indexName)
+	if err != nil {
+		return err
+	}
+	if err := bt.Delete(entryKey(key, rid)); !errors.Is(err, ErrKeyNotFound) {
+		return err
+	}
+	return nil
+}
+
+// Delete removes every entry for a key.
+func (im *IndexManager) Delete(indexName string, key []byte) error {
+	rids, err := im.SearchAll(indexName, key)
+	if err != nil {
+		return err
+	}
+	for _, rid := range rids {
+		if err := im.RemoveEntry(indexName, key, rid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Search looks up a key in an index.
 func (im *IndexManager) Search(indexName string, key []byte) (storage.RID, error) {
-	im.mu.RLock()
-	meta, ok := im.indexes[indexName]
-	im.mu.RUnlock()
-	if !ok {
-		return storage.RID{}, ErrIndexNotFound
-	}
-
-	bt, err := im.GetBTree(indexName)
+	rids, err := im.SearchAll(indexName, key)
 	if err != nil {
 		return storage.RID{}, err
 	}
-	rid, err := bt.Search(key)
-	if err != nil {
-		return rid, err
-	}
-	// Fill in the table name from metadata (not stored in B+ tree)
-	rid.Table = meta.TableName
-	return rid, nil
+	return rids[0], nil
 }
 
-// SearchAll finds all RIDs matching an exact key (for non-unique indexes).
+// SearchAll finds all RIDs matching an exact key, or returns ErrKeyNotFound.
 func (im *IndexManager) SearchAll(indexName string, key []byte) ([]storage.RID, error) {
-	im.mu.RLock()
-	meta, ok := im.indexes[indexName]
-	im.mu.RUnlock()
-	if !ok {
-		return nil, ErrIndexNotFound
+	if len(key) == 0 {
+		return nil, ErrEmptyKey
 	}
-
-	bt, err := im.GetBTree(indexName)
-	if err != nil {
-		return nil, err
+	rids, err := im.SearchRange(indexName, key, key)
+	if err == nil && len(rids) == 0 {
+		return nil, ErrKeyNotFound
 	}
-	rids, err := bt.SearchAll(key)
-	if err != nil {
-		return nil, err
-	}
-	// Fill in the table name for all RIDs
-	for i := range rids {
-		rids[i].Table = meta.TableName
-	}
-	return rids, nil
+	return rids, err
 }
 
-// SearchRange performs a range scan on an index.
+// SearchRange returns the RIDs for keys from startKey to endKey, inclusive, in
+// key order. A nil key leaves that end open.
 func (im *IndexManager) SearchRange(indexName string, startKey, endKey []byte) ([]storage.RID, error) {
-	im.mu.RLock()
-	meta, ok := im.indexes[indexName]
-	im.mu.RUnlock()
-	if !ok {
-		return nil, ErrIndexNotFound
+	meta, err := im.GetIndex(indexName)
+	if err != nil {
+		return nil, err
 	}
-
 	bt, err := im.GetBTree(indexName)
 	if err != nil {
 		return nil, err
+	}
+	if startKey != nil {
+		startKey = entryKey(startKey, storage.RID{})
+	}
+	if endKey != nil {
+		endKey = entryKey(endKey, storage.RID{Page: math.MaxUint32, Slot: math.MaxUint16})
 	}
 	rids, err := bt.SearchRange(startKey, endKey)
 	if err != nil {
 		return nil, err
 	}
-	// Fill in the table name for all RIDs
+	// Fill in the table name for all RIDs (not stored in B+ tree)
 	for i := range rids {
 		rids[i].Table = meta.TableName
 	}
 	return rids, nil
 }
 
-// Close closes all open indexes.
+// entryKey returns the tree key of an entry: the index key, then the RID. The
+// index key is encoded so that entries sort by it first, whatever bytes it
+// contains: a zero byte becomes 00 FF, and 00 00 marks the end.
+func entryKey(key []byte, rid storage.RID) []byte {
+	out := make([]byte, 0, len(key)+8)
+	for _, b := range key {
+		out = append(out, b)
+		if b == 0 {
+			out = append(out, 0xFF)
+		}
+	}
+	out = append(out, 0, 0)
+	out = binary.BigEndian.AppendUint32(out, rid.Page)
+	return binary.BigEndian.AppendUint16(out, rid.Slot)
+}
+
+// Close writes everything to disk and closes all open indexes.
 func (im *IndexManager) Close() error {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 
-	// Update root pages in metadata (may have changed due to splits)
+	// Root pages may have changed due to splits.
 	for name, bt := range im.btrees {
 		if idx, ok := im.indexes[name]; ok {
-			idx.RootPage = bt.RootPage()
+			updated := *idx
+			updated.RootPage = bt.RootPage()
+			im.indexes[name] = &updated
 		}
 	}
-
-	// Save updated metadata
-	_ = im.saveIndexesLocked()
-
-	var lastErr error
+	var errs []error
+	if len(im.btrees) > 0 {
+		errs = append(errs, im.saveIndexesLocked())
+	}
 	for name, pager := range im.pagers {
-		if err := pager.Close(); err != nil {
-			lastErr = fmt.Errorf("close pager %s: %w", name, err)
+		if err := errors.Join(pager.Sync(), pager.Close()); err != nil {
+			errs = append(errs, fmt.Errorf("close index %s: %w", name, err))
 		}
 	}
-
 	im.btrees = make(map[string]*BTree)
 	im.pagers = make(map[string]*storage.Pager)
 
-	return lastErr
+	if err := errors.Join(errs...); err != nil {
+		return err // without the marker, the next open rebuilds
+	}
+	return storage.WriteFileAtomic(filepath.Join(im.dataDir, CleanMarkerFile), nil, 0o644)
 }
 
 // === Key Encoding Helpers ===

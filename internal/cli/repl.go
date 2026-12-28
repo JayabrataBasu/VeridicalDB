@@ -14,6 +14,7 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/log"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/shard"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
 	"github.com/chzyer/readline"
 )
 
@@ -28,7 +29,8 @@ type REPL struct {
 	coord   *shard.Coordinator
 }
 
-func (r *REPL) catalog() *catalog.Catalog { return r.db.Catalog() }
+// catalog returns the catalog of the session's current database.
+func (r *REPL) catalog() *catalog.Catalog { return r.session.Catalog() }
 
 // NewREPL creates a new REPL instance
 func NewREPL(cfg *config.Config, log *log.Logger) *REPL {
@@ -40,11 +42,12 @@ func NewREPL(cfg *config.Config, log *log.Logger) *REPL {
 
 // Initialize opens the database engine and creates the REPL's session.
 func (r *REPL) Initialize() error {
-	db, err := engine.Open(engine.Config{
-		DataDir:  r.config.Storage.DataDir,
-		PageSize: r.config.Storage.PageSize,
-		Logger:   r.log,
-	})
+	for _, message := range r.config.Unused() {
+		r.log.Warn(message)
+	}
+	dbConfig := engine.ConfigFrom(r.config.Storage)
+	dbConfig.Logger = r.log
+	db, err := engine.Open(dbConfig)
 	if err != nil {
 		return fmt.Errorf("failed to open database: %w", err)
 	}
@@ -204,6 +207,15 @@ func (r *REPL) processCommand(input string) commandResult {
 }
 
 func (r *REPL) executeSQL(input string) commandResult {
+	for _, statement := range parse.Split(input) {
+		if result := r.executeStatement(statement); result != commandOK {
+			return result
+		}
+	}
+	return commandOK
+}
+
+func (r *REPL) executeStatement(input string) commandResult {
 	res, err := r.session.ExecuteSQL(input)
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
@@ -298,7 +310,21 @@ func (r *REPL) handleBackslashCommand(input string) commandResult {
 		return commandOK
 
 	case "\\di", "\\indexes":
-		fmt.Println("No indexes defined.")
+		indexes := r.session.ListIndexes()
+		if len(indexes) == 0 {
+			fmt.Println("No indexes defined.")
+			return commandOK
+		}
+		fmt.Println("\nIndexes")
+		fmt.Println("=======")
+		for _, idx := range indexes {
+			unique := ""
+			if idx.Unique {
+				unique = " UNIQUE"
+			}
+			fmt.Printf("  %s ON %s (%s)%s\n", idx.Name, idx.TableName, strings.Join(idx.Columns, ", "), unique)
+		}
+		fmt.Println()
 		return commandOK
 
 	case "\\d":
@@ -419,7 +445,7 @@ func (r *REPL) printConfig() {
 	fmt.Printf("  Data Directory:   %s\n", r.config.Storage.DataDir)
 	fmt.Printf("  Page Size:        %d bytes\n", r.config.Storage.PageSize)
 	fmt.Printf("  Buffer Pool:      %d MB\n", r.config.Storage.BufferPoolMB)
-	fmt.Printf("  WAL Directory:    %s\n", r.config.Storage.WalDir)
+	fmt.Printf("  WAL Directory:    %s\n", r.config.Storage.DataDir)
 	fmt.Printf("\nLogging:\n")
 	fmt.Printf("  Level:            %s\n", r.config.Logging.Level)
 	fmt.Printf("  Format:           %s\n", r.config.Logging.Format)
@@ -465,112 +491,4 @@ func newCompleter() *readline.PrefixCompleter {
 		readline.PcItem("\\help"),
 		readline.PcItem("\\q"),
 	)
-}
-
-// RunInteractive is a compatibility function that starts the REPL in interactive mode.
-// This function provides compatibility with the cmd/server main.go interface.
-// RunInteractive starts the REPL against an already-open engine.DB. The caller
-// retains ownership of db and is responsible for closing it.
-func RunInteractive(db *engine.DB, dataDir string) error {
-	// Build a logger for the REPL; the exact level here is not important.
-	replLog, err := log.NewFromConfig("info", "text", "stdout")
-	if err != nil {
-		replLog = log.NewNop()
-	}
-
-	cfg := &config.Config{
-		Storage: config.StorageConfig{
-			DataDir:  dataDir,
-			PageSize: 4096,
-		},
-	}
-
-	repl := &REPL{
-		config:  cfg,
-		log:     replLog,
-		db:      db,
-		ownsDB:  false,
-		session: db.NewSession(),
-	}
-
-	coord, err := SetupShardCoordinator(repl.config, repl.session)
-	if err != nil {
-		return fmt.Errorf("failed to initialize shard coordinator: %w", err)
-	}
-	repl.coord = coord
-	defer repl.closeResources()
-
-	// Configure readline
-	rlConfig := &readline.Config{
-		Prompt:          "veridicaldb> ",
-		HistoryFile:     getHistoryFile(),
-		InterruptPrompt: "^C",
-		EOFPrompt:       "exit",
-		AutoComplete:    newCompleter(),
-	}
-
-	rl, err := readline.NewEx(rlConfig)
-	if err != nil {
-		return fmt.Errorf("failed to initialize readline: %w", err)
-	}
-	defer func() { _ = rl.Close() }()
-	repl.rl = rl
-
-	// Print welcome message
-	repl.printWelcome()
-
-	// Main REPL loop
-	var multilineBuffer strings.Builder
-	inMultiline := false
-
-	for {
-		// Update prompt for multiline input
-		if inMultiline {
-			rl.SetPrompt("         -> ")
-		} else {
-			rl.SetPrompt("veridicaldb> ")
-		}
-
-		line, err := rl.Readline()
-		if err == readline.ErrInterrupt {
-			if inMultiline {
-				// Cancel multiline input
-				multilineBuffer.Reset()
-				inMultiline = false
-				fmt.Println("^C")
-				continue
-			}
-			continue
-		} else if err == io.EOF {
-			fmt.Println("\nGoodbye!")
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("readline error: %w", err)
-		}
-
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		// Handle multiline input
-		multilineBuffer.WriteString(line)
-		fullInput := multilineBuffer.String()
-
-		// Check if command is complete (ends with semicolon for SQL, immediate for backslash commands)
-		if strings.HasPrefix(fullInput, "\\") || strings.HasSuffix(fullInput, ";") {
-			// Process complete command
-			result := repl.processCommand(strings.TrimSuffix(fullInput, ";"))
-			if result == commandExit {
-				fmt.Println("Goodbye!")
-				return nil
-			}
-			multilineBuffer.Reset()
-			inMultiline = false
-		} else {
-			// Continue collecting multiline input
-			multilineBuffer.WriteString(" ")
-			inMultiline = true
-		}
-	}
 }

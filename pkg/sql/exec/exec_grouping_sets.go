@@ -98,73 +98,15 @@ func computeGroupingSets(
 		}
 	}
 
-	accumulate := func(aggs []aggregatorState, row []catalog.Value) {
+	accumulate := func(aggs []aggregatorState, row []catalog.Value) error {
 		for i, ci := range columnInfos {
-			if !ci.isAggregate {
-				continue
-			}
-			agg := ci.aggregate
-			if agg.Arg == "*" {
-				aggs[i].count++
-				aggs[i].hasValue = true
-				continue
-			}
-			_, idx := schema.ColumnByName(agg.Arg)
-			if idx < 0 {
-				continue
-			}
-			val := row[idx]
-			if val.IsNull {
-				continue
-			}
-			aggs[i].hasValue = true
-			aggs[i].count++
-			switch agg.Function {
-			case "SUM", "AVG":
-				switch val.Type {
-				case catalog.TypeInt32:
-					aggs[i].sum += int64(val.Int32)
-				case catalog.TypeInt64:
-					aggs[i].sum += val.Int64
-				}
-			case "MIN":
-				if compareValuesForSort(val, aggs[i].min) < 0 || aggs[i].min.Type == catalog.TypeUnknown {
-					aggs[i].min = val
-				}
-			case "MAX":
-				if compareValuesForSort(val, aggs[i].max) > 0 || aggs[i].max.Type == catalog.TypeUnknown {
-					aggs[i].max = val
+			if ci.isAggregate {
+				if err := aggs[i].addRow(ci.aggregate, schema, row); err != nil {
+					return err
 				}
 			}
 		}
-	}
-
-	finishAgg := func(aggState aggregatorState, fn string) catalog.Value {
-		switch fn {
-		case "COUNT":
-			return catalog.NewInt64(aggState.count)
-		case "SUM":
-			if aggState.hasValue {
-				return catalog.NewInt64(aggState.sum)
-			}
-			return catalog.Null(catalog.TypeInt64)
-		case "AVG":
-			if aggState.count > 0 {
-				return catalog.NewInt64(aggState.sum / aggState.count)
-			}
-			return catalog.Null(catalog.TypeInt64)
-		case "MIN":
-			if aggState.hasValue {
-				return aggState.min
-			}
-			return catalog.Null(catalog.TypeUnknown)
-		case "MAX":
-			if aggState.hasValue {
-				return aggState.max
-			}
-			return catalog.Null(catalog.TypeUnknown)
-		}
-		return catalog.Null(catalog.TypeUnknown)
+		return nil
 	}
 
 	var resultRows [][]catalog.Value
@@ -181,27 +123,21 @@ func computeGroupingSets(
 		var groupOrder []string
 
 		for _, row := range allRows {
-			var keyParts []string
-			for _, idx := range groupIndices {
-				if row[idx].IsNull {
-					keyParts = append(keyParts, "NULL")
-				} else {
-					keyParts = append(keyParts, row[idx].String())
-				}
+			groupKey := make([]catalog.Value, len(groupIndices))
+			for i, idx := range groupIndices {
+				groupKey[i] = row[idx]
 			}
-			key := strings.Join(keyParts, "|")
+			key := rowKey(groupKey)
 
 			grp, ok := groups[key]
 			if !ok {
-				groupKey := make([]catalog.Value, len(groupIndices))
-				for i, idx := range groupIndices {
-					groupKey[i] = row[idx]
-				}
 				grp = &groupingSetState{groupKey: groupKey, aggregators: make([]aggregatorState, len(stmt.Columns))}
 				groups[key] = grp
 				groupOrder = append(groupOrder, key)
 			}
-			accumulate(grp.aggregators, row)
+			if err := accumulate(grp.aggregators, row); err != nil {
+				return nil, err
+			}
 		}
 
 		for _, key := range groupOrder {
@@ -210,7 +146,7 @@ func computeGroupingSets(
 			for i, ci := range columnInfos {
 				switch {
 				case ci.isAggregate:
-					resultRow[i] = finishAgg(grp.aggregators[i], ci.aggregate.Function)
+					resultRow[i] = grp.aggregators[i].result(ci.aggregate.Function)
 				case ci.isGrouping:
 					if groupColSet[ci.groupingArg] {
 						resultRow[i] = catalog.NewInt64(0)
@@ -228,26 +164,6 @@ func computeGroupingSets(
 					} else {
 						resultRow[i] = catalog.Null(catalog.TypeUnknown)
 					}
-				}
-			}
-			resultRows = append(resultRows, resultRow)
-		}
-
-		// Empty grouping set () with data but no group produced above → grand total.
-		if len(gs.Columns) == 0 && len(allRows) > 0 && len(groupOrder) == 0 {
-			grand := make([]aggregatorState, len(stmt.Columns))
-			for _, row := range allRows {
-				accumulate(grand, row)
-			}
-			resultRow := make([]catalog.Value, len(stmt.Columns))
-			for i, ci := range columnInfos {
-				switch {
-				case ci.isAggregate:
-					resultRow[i] = finishAgg(grand[i], ci.aggregate.Function)
-				case ci.isGrouping:
-					resultRow[i] = catalog.NewInt64(1)
-				default:
-					resultRow[i] = catalog.Null(catalog.TypeUnknown)
 				}
 			}
 			resultRows = append(resultRows, resultRow)

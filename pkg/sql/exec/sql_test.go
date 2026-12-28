@@ -692,6 +692,34 @@ func TestInsertOnConflict(t *testing.T) {
 	}
 }
 
+// TestInsertOnConflictRejectsUniqueViolation is a regression test for
+// AUDIT_2026-10.md finding Q7: ON CONFLICT DO UPDATE used to skip
+// re-validating UNIQUE constraints (only FK/VARCHAR-length were checked),
+// so an upsert could be used to silently violate one.
+func TestInsertOnConflictRejectsUniqueViolation(t *testing.T) {
+	tm := setupTestTableManager(t)
+	executor := newParitySession(t, tm)
+
+	executeSQL(t, executor, "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE);")
+	executeSQL(t, executor, "INSERT INTO t VALUES (1, 'a@x.com');")
+	executeSQL(t, executor, "INSERT INTO t VALUES (2, 'b@x.com');")
+
+	_, err := executeSQLWithError(executor, `
+		INSERT INTO t (id, email) VALUES (2, 'ignored')
+		ON CONFLICT (id) DO UPDATE SET email = 'a@x.com';
+	`)
+	if err == nil {
+		t.Fatal("expected ON CONFLICT DO UPDATE to be rejected for violating the UNIQUE constraint on email")
+	}
+
+	// Row 2's email must be unchanged — the rejected update must not have
+	// partially applied.
+	result := executeSQL(t, executor, "SELECT email FROM t WHERE id = 2;")
+	if len(result.Rows) != 1 || result.Rows[0][0].Text != "b@x.com" {
+		t.Fatalf("expected row 2's email to remain 'b@x.com' after the rejected upsert, got %v", result.Rows)
+	}
+}
+
 // TestUpdateWithFrom tests UPDATE ... FROM ... WHERE (PostgreSQL style).
 func TestUpdateWithFrom(t *testing.T) {
 	tm := setupTestTableManager(t)
@@ -4750,6 +4778,43 @@ func TestWindowFrameExecution(t *testing.T) {
 	}
 }
 
+// TestWindowRangeFramePeers is a regression test for AUDIT_2026-10.md
+// finding Q4: the default window frame (RANGE semantics) must include all
+// rows tying on the ORDER BY key ("peers"), not just rows up to the current
+// row's physical position.
+func TestWindowRangeFramePeers(t *testing.T) {
+	tm := setupTestTableManager(t)
+	executor := newParitySession(t, tm)
+
+	executeSQL(t, executor, "CREATE TABLE peer_test (grp INT, val INT);")
+	executeSQL(t, executor, "INSERT INTO peer_test VALUES (1, 10);")
+	executeSQL(t, executor, "INSERT INTO peer_test VALUES (1, 20);") // peer of the row above (same grp)
+	executeSQL(t, executor, "INSERT INTO peer_test VALUES (2, 30);")
+
+	result := executeSQL(t, executor, `
+		SELECT grp, val, SUM(val) OVER (ORDER BY grp) AS running_total
+		FROM peer_test ORDER BY grp, val;
+	`)
+
+	if len(result.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(result.Rows))
+	}
+
+	expected := []int64{30, 30, 60} // both grp=1 peers see the same total; grp=2 sees the grand total
+	for i, row := range result.Rows {
+		var got int64
+		switch row[2].Type {
+		case catalog.TypeInt64:
+			got = row[2].Int64
+		case catalog.TypeInt32:
+			got = int64(row[2].Int32)
+		}
+		if got != expected[i] {
+			t.Errorf("row %d: expected running_total %d, got %d", i, expected[i], got)
+		}
+	}
+}
+
 // TestNthValue tests NTH_VALUE window function.
 func TestNthValue(t *testing.T) {
 	tm := setupTestTableManager(t)
@@ -4859,6 +4924,34 @@ func TestLateralJoin(t *testing.T) {
 	}
 	if top["Sales"] != "Dave" {
 		t.Errorf("Sales top earner: want Dave, got %q", top["Sales"])
+	}
+}
+
+// TestLateralJoinCrossDropsEmptyCorrelatedResult is a regression test for
+// AUDIT_2026-10.md finding Q5: unlike LEFT JOIN LATERAL, CROSS JOIN LATERAL
+// (and comma-LATERAL, which parses with the same JoinType) must drop the
+// outer row when the correlated subquery returns no rows, not pad it with
+// NULLs.
+func TestLateralJoinCrossDropsEmptyCorrelatedResult(t *testing.T) {
+	tm := setupTestTableManager(t)
+	executor := newParitySession(t, tm)
+
+	executeSQL(t, executor, "CREATE TABLE t (id INT PRIMARY KEY);")
+	executeSQL(t, executor, "INSERT INTO t VALUES (1);")
+	executeSQL(t, executor, "INSERT INTO t VALUES (2);")
+	executeSQL(t, executor, "CREATE TABLE other (id INT PRIMARY KEY, val TEXT);")
+	executeSQL(t, executor, "INSERT INTO other VALUES (1, 'match');")
+	// No row in other for id=2.
+
+	result := executeSQL(t, executor, `
+		SELECT t.id, s.val FROM t, LATERAL (SELECT val FROM other WHERE id = t.id) s;
+	`)
+
+	if len(result.Rows) != 1 {
+		t.Fatalf("expected 1 row (id=2's empty correlated result dropped), got %d: %v", len(result.Rows), result.Rows)
+	}
+	if result.Rows[0][1].Text != "match" {
+		t.Errorf("expected the remaining row's val to be 'match', got %q", result.Rows[0][1].Text)
 	}
 }
 
@@ -5664,6 +5757,37 @@ func TestRecursiveCTE(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRecursiveCTEUnionDedupOnCycle is a regression test for
+// AUDIT_2026-10.md finding Q3: a recursive CTE using plain UNION (not UNION
+// ALL) must deduplicate across iterations so a cyclic graph terminates at
+// its fixed point instead of running to maxIterations.
+func TestRecursiveCTEUnionDedupOnCycle(t *testing.T) {
+	tm := setupTestTableManager(t)
+	exec := newParitySession(t, tm)
+
+	executeSQL(t, exec, "CREATE TABLE seed (node INT)")
+	executeSQL(t, exec, "INSERT INTO seed VALUES (1)")
+	executeSQL(t, exec, "CREATE TABLE edges (src INT, dst INT)")
+	executeSQL(t, exec, "INSERT INTO edges VALUES (1, 2)")
+	executeSQL(t, exec, "INSERT INTO edges VALUES (2, 1)") // cycle back to 1
+
+	result := executeSQL(t, exec, `
+		WITH RECURSIVE reach AS (
+			SELECT node FROM seed
+			UNION
+			SELECT e.dst AS node FROM edges e JOIN reach r ON e.src = r.node
+		)
+		SELECT node FROM reach
+	`)
+
+	if len(result.Rows) != 2 {
+		t.Errorf("expected the fixed point {1, 2} (2 rows), got %d rows", len(result.Rows))
+		for i, row := range result.Rows {
+			t.Logf("Row %d: %v", i, row)
+		}
+	}
 }
 
 // ==================== Full-Text Search Tests ====================

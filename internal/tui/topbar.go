@@ -36,7 +36,7 @@ func (m *Model) currentDBName() string {
 			return db
 		}
 	}
-	return "default"
+	return "no database"
 }
 
 // renderTopBar draws the full-width application header: brand on the left, the

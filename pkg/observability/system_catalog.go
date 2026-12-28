@@ -27,6 +27,7 @@ type SystemCatalog struct {
 
 	// Optional metrics providers
 	shardMetricsProvider metricsProvider
+	extraProviders       []metricsProvider
 }
 
 type metricsProvider interface {
@@ -340,6 +341,11 @@ func (sc *SystemCatalog) GetMemoryStats() []SystemTableRow {
 	}
 }
 
+// SetStatistics makes the catalog report stats, which the database updates.
+func (sc *SystemCatalog) SetStatistics(stats *Statistics) {
+	sc.stats = stats
+}
+
 // Stats returns the statistics tracker.
 func (sc *SystemCatalog) Stats() *Statistics {
 	return sc.stats
@@ -352,6 +358,15 @@ func (sc *SystemCatalog) SetShardMetricsProvider(provider metricsProvider) {
 	sc.shardMetricsProvider = provider
 }
 
+// AddMetricsProvider attaches an additional Prometheus-text metrics source
+// (e.g. pkg/vacuum.Metrics, pkg/backup.Metrics) whose output is appended to
+// PrometheusMetrics(). Unlike the shard provider, any number may be added.
+func (sc *SystemCatalog) AddMetricsProvider(provider metricsProvider) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.extraProviders = append(sc.extraProviders, provider)
+}
+
 // PrometheusMetrics returns metrics in Prometheus format.
 func (sc *SystemCatalog) PrometheusMetrics() string {
 	stats := sc.stats.Snapshot()
@@ -359,13 +374,19 @@ func (sc *SystemCatalog) PrometheusMetrics() string {
 	runtime.ReadMemStats(&m)
 	tableCount := 0
 	var shardMetrics string
+	var extraMetrics []string
 
 	sc.mu.RLock()
 	if sc.cat != nil {
-		tableCount = len(sc.cat.ListTables())
+		tableCount = len(sc.cat.AllTables())
 	}
 	if sc.shardMetricsProvider != nil {
 		shardMetrics = strings.TrimSpace(sc.shardMetricsProvider.PrometheusMetrics())
+	}
+	for _, p := range sc.extraProviders {
+		if text := strings.TrimSpace(p.PrometheusMetrics()); text != "" {
+			extraMetrics = append(extraMetrics, text)
+		}
 	}
 	sc.mu.RUnlock()
 
@@ -427,9 +448,11 @@ veridicaldb_uptime_seconds %d
 		int64(time.Since(stats.StartTime).Seconds()),
 	)
 
-	if shardMetrics == "" {
-		return metrics
+	if shardMetrics != "" {
+		metrics = metrics + "\n" + shardMetrics + "\n"
 	}
-
-	return metrics + "\n" + shardMetrics + "\n"
+	for _, text := range extraMetrics {
+		metrics = metrics + "\n" + text + "\n"
+	}
+	return metrics
 }

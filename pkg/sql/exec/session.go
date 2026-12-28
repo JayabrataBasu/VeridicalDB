@@ -1,14 +1,17 @@
 package exec
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/fts"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/lock"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/observability"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/planner"
@@ -32,6 +35,10 @@ type Session struct {
 	triggerCat           *catalog.TriggerCatalog   // Optional, for trigger support
 	procCat              *catalog.ProcedureCatalog // Optional, for stored procedures/functions
 
+	// activity counts what the session does; see SetStatistics.
+	activity *observability.Statistics
+	counting bool // inside a statement that is counted
+
 	// currentTx is the current transaction, or nil if in autocommit mode.
 	currentTx *txn.Transaction
 
@@ -46,6 +53,10 @@ type Session struct {
 
 	// currentDatabase is the current database namespace for this session
 	currentDatabase string
+
+	// depth counts the statements now running: more than one when a trigger or
+	// function runs statements of its own.
+	depth int
 }
 
 type MetricsProvider interface {
@@ -127,6 +138,7 @@ func (s *Session) StatsManager() *stats.StatsManager {
 // SetUserCatalog sets the user catalog for authentication.
 func (s *Session) SetUserCatalog(userCat *auth.UserCatalog) {
 	s.userCat = userCat
+	s.executor.userCat = userCat
 }
 
 // SetDatabaseManager sets the database manager for multi-database support.
@@ -185,6 +197,19 @@ func (s *Session) Catalog() *catalog.Catalog {
 	return s.mtm.Catalog()
 }
 
+// Users returns the user catalog (nil if auth is disabled for this session).
+// Mutations should still go through SQL (CREATE/ALTER/DROP USER, GRANT,
+// REVOKE) so privilege checks and audit logging stay centralized; this is
+// for callers (the TUI's Users screen) that only need to list/inspect users.
+func (s *Session) Users() *auth.UserCatalog {
+	return s.userCat
+}
+
+// DataDir returns the on-disk directory this session's tables live in.
+func (s *Session) DataDir() string {
+	return s.mtm.TableManager().DataDir()
+}
+
 // CurrentDatabase returns the current database for this session.
 func (s *Session) CurrentDatabase() string {
 	return s.currentDatabase
@@ -197,8 +222,25 @@ func (s *Session) SetCurrentDatabase(dbName string) error {
 			return fmt.Errorf("database %q does not exist", dbName)
 		}
 	}
-	s.currentDatabase = dbName
+	s.useDatabase(dbName)
 	return nil
+}
+
+func (s *Session) useDatabase(name string) {
+	if s.currentDatabase == name {
+		return
+	}
+	s.currentDatabase = name
+	if s.dbMgr == nil {
+		return // the name is only a label
+	}
+	s.executor.useDatabase(name)
+	s.mtm = s.executor.mtm
+	s.procCat = s.executor.procCat
+	s.queryCache.Clear()
+	if s.statsMan != nil { // it knows tables by unqualified name
+		s.SetStatsManager(stats.NewStatsManager())
+	}
 }
 
 // SetCurrentUser sets the authenticated user for this session.
@@ -228,6 +270,34 @@ func (s *Session) Authenticate(username, password string) error {
 
 // ExecuteSQL parses and executes a SQL string.
 func (s *Session) ExecuteSQL(input string) (*Result, error) {
+	return s.counted(func() (*Result, error) { return s.executeSQL(input) })
+}
+
+// SetStatistics makes the session count its activity in stats, which other
+// sessions may share.
+func (s *Session) SetStatistics(stats *observability.Statistics) { s.activity = stats }
+
+// Statistics returns what SetStatistics set, or nil.
+func (s *Session) Statistics() *observability.Statistics { return s.activity }
+
+// counted runs a statement and counts it, unless it is part of another one.
+func (s *Session) counted(run func() (*Result, error)) (*Result, error) {
+	if s.activity == nil || s.counting {
+		return run()
+	}
+	s.counting = true
+	start := time.Now()
+	ok := false
+	defer func() {
+		s.counting = false
+		s.activity.RecordQuery(ok, time.Since(start).Nanoseconds())
+	}()
+	result, err := run()
+	ok = err == nil
+	return result, err
+}
+
+func (s *Session) executeSQL(input string) (*Result, error) {
 	var stmt ast.Statement
 	var cachedPlan *planner.ExecutionPlan
 	useQueryCache := s.queryCache != nil && isQueryCacheCandidateSQL(input)
@@ -266,7 +336,12 @@ func (s *Session) ExecuteSQL(input string) (*Result, error) {
 			}
 		}
 		if plan != nil {
-			return s.executeSelectWithPlan(selectStmt, plan)
+			if err := s.authorize(stmt); err != nil { // Execute is bypassed
+				return nil, err
+			}
+			return s.runStatement(func(tx *txn.Transaction) (*Result, error) {
+				return s.executor.executeSelectWithPlan(selectStmt, tx, plan)
+			})
 		}
 	}
 
@@ -294,7 +369,17 @@ func (s *Session) QueryCacheStats() QueryCacheStats {
 
 // Execute executes a SQL statement and returns the result.
 func (s *Session) Execute(stmt ast.Statement) (*Result, error) {
+	return s.counted(func() (*Result, error) { return s.execute(stmt) })
+}
+
+func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 	// Handle transaction control statements specially
+	switch stmt.(type) {
+	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt:
+		if s.depth > 0 {
+			return nil, errors.New("cannot begin or end a transaction inside a trigger")
+		}
+	}
 	switch stmt.(type) {
 	case *ast.BeginStmt:
 		return s.handleBegin()
@@ -314,6 +399,13 @@ func (s *Session) Execute(stmt ast.Statement) (*Result, error) {
 		return s.handleDeallocate(typedStmt)
 	}
 
+	if changesSchema(stmt) {
+		defer s.enterStatement(true)()
+	}
+	if err := s.authorize(stmt); err != nil {
+		return nil, err
+	}
+
 	// For DDL statements (CREATE/DROP), we don't need a transaction
 	switch typedStmt := stmt.(type) {
 	case *ast.CreateTableStmt:
@@ -321,6 +413,12 @@ func (s *Session) Execute(stmt ast.Statement) (*Result, error) {
 			return nil, err
 		}
 		result, err := s.executor.Execute(stmt, s.currentTx)
+		if err == nil && s.currentUser != "" {
+			_, err = s.mtm.TableManager().AlterTable(typedStmt.TableName, func(m *catalog.TableMeta) error {
+				m.Owner = s.currentUser
+				return nil
+			})
+		}
 		if err == nil {
 			s.invalidateQueryCacheForStatement(stmt)
 		}
@@ -412,71 +510,85 @@ func (s *Session) Execute(stmt ast.Statement) (*Result, error) {
 	}
 
 	// For DML statements, we need a transaction
-	tx, shouldCommit, err := s.ensureTransaction()
+	result, err := s.runStatement(func(tx *txn.Transaction) (*Result, error) {
+		return s.executor.Execute(stmt, tx)
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	result, err := s.executor.Execute(stmt, tx)
-	if err != nil {
-		// If autocommit and error, abort the transaction
-		if shouldCommit {
-			// Release locks
-			if s.lockMgr != nil {
-				s.lockMgr.ReleaseAll(tx.ID)
-			}
-			_ = s.mtm.AbortTxn(tx.ID)
-			s.currentTx = nil
-		}
-		return nil, err
-	}
-
-	// If autocommit, commit the transaction and release locks
-	if shouldCommit {
-		// Release locks
-		if s.lockMgr != nil {
-			s.lockMgr.ReleaseAll(tx.ID)
-		}
-		if err := s.mtm.CommitTxn(tx.ID); err != nil {
-			return nil, fmt.Errorf("autocommit failed: %w", err)
-		}
-		s.currentTx = nil
-	}
-
 	s.invalidateQueryCacheForStatement(stmt)
-
 	return result, nil
 }
 
-func (s *Session) executeSelectWithPlan(stmt *ast.SelectStmt, plan *planner.ExecutionPlan) (*Result, error) {
+// runStatement runs fn in the current transaction, or in one of its own that is
+// then committed. If fn fails, none of its changes remain.
+func (s *Session) runStatement(fn func(tx *txn.Transaction) (*Result, error)) (result *Result, err error) {
+	defer s.enterStatement(false)()
+
 	tx, shouldCommit, err := s.ensureTransaction()
 	if err != nil {
 		return nil, err
 	}
+	if !shouldCommit {
+		mark := s.mtm.BeginStatement(tx)
+		result, err = fn(tx)
+		return result, errors.Join(err, s.mtm.EndStatement(tx, mark, err != nil))
+	}
 
-	result, err := s.executor.executeSelectWithPlan(stmt, tx, plan)
-	if err != nil {
-		if shouldCommit {
-			if s.lockMgr != nil {
-				s.lockMgr.ReleaseAll(tx.ID)
-			}
+	// Statements run by triggers and functions join this one's transaction.
+	s.currentTx = tx
+	finished := false
+	defer func() {
+		s.currentTx = nil
+		if !finished { // fn panicked
 			_ = s.mtm.AbortTxn(tx.ID)
-			s.currentTx = nil
 		}
+	}()
+	mark := s.mtm.BeginStatement(tx)
+	result, err = fn(tx)
+	finished = true
+	_ = s.mtm.EndStatement(tx, mark, false) // aborting undoes everything
+	if s.lockMgr != nil {
+		s.lockMgr.ReleaseAll(tx.ID)
+	}
+	if err != nil {
+		_ = s.mtm.AbortTxn(tx.ID)
 		return nil, err
 	}
-
-	if shouldCommit {
-		if s.lockMgr != nil {
-			s.lockMgr.ReleaseAll(tx.ID)
-		}
-		if err := s.mtm.CommitTxn(tx.ID); err != nil {
-			return nil, fmt.Errorf("autocommit failed: %w", err)
-		}
-		s.currentTx = nil
+	if err := s.mtm.CommitTxn(tx.ID); err != nil {
+		return nil, fmt.Errorf("autocommit failed: %w", err)
 	}
-
 	return result, nil
+}
+
+// enterStatement marks a statement as running and keeps table definitions
+// stable meanwhile, or, for one that changes them, waits for exclusive access.
+// It returns the function to call at the end. Only the outermost statement
+// takes the lock.
+func (s *Session) enterStatement(changesSchema bool) (leave func()) {
+	unlock := func() {}
+	if s.depth == 0 {
+		unlock = s.mtm.LockSchema(changesSchema)
+	}
+	s.depth++
+	return func() {
+		s.depth--
+		unlock()
+	}
+}
+
+// changesSchema reports whether a statement creates, changes or removes
+// something other statements look up by name.
+func changesSchema(stmt ast.Statement) bool {
+	switch stmt.(type) {
+	case *ast.CreateTableStmt, *ast.DropTableStmt, *ast.AlterTableStmt,
+		*ast.CreateIndexStmt, *ast.DropIndexStmt,
+		*ast.CreateFTSIndexStmt, *ast.DropFTSIndexStmt,
+		*ast.CreateTriggerStmt, *ast.DropTriggerStmt,
+		*ast.DropDatabaseStmt, *ast.DropUserStmt: // which clears its ownerships
+		return true
+	}
+	return false
 }
 
 func (s *Session) invalidateQueryCacheForStatement(stmt ast.Statement) {
@@ -623,50 +735,8 @@ func (s *Session) handleCreateIndex(stmt *ast.CreateIndexStmt) (*Result, error) 
 		return nil, fmt.Errorf("table '%s' not found", stmt.TableName)
 	}
 
-	// Validate columns exist
-	for _, colName := range stmt.Columns {
-		col, _ := meta.Schema.ColumnByName(colName)
-		if col == nil {
-			return nil, fmt.Errorf("column '%s' not found in table '%s'", colName, stmt.TableName)
-		}
-	}
-
-	// Create the index
-	err = s.idxMgr.CreateIndex(btree.IndexMeta{
-		Name:      stmt.IndexName,
-		TableName: stmt.TableName,
-		Columns:   stmt.Columns,
-		Unique:    stmt.Unique,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create index: %w", err)
-	}
-
-	// Populate the index with existing data
-	// Use a read-only transaction to scan all visible rows
-	tempTx := s.txnMgr.Begin()
-	defer func() { _ = s.mtm.CommitTxn(tempTx.ID) }()
-
-	rowCount := 0
-	err = s.mtm.Scan(stmt.TableName, tempTx, func(row *catalog.MVCCRow) (bool, error) {
-		// Build index key
-		key, err := s.buildIndexKeyForRow(stmt.Columns, row.Values, meta.Schema)
-		if err != nil {
-			return false, err
-		}
-
-		// Insert into index
-		if err := s.idxMgr.Insert(stmt.IndexName, key, row.RID); err != nil {
-			// For unique indexes, this would fail on duplicates
-			return false, fmt.Errorf("index insert: %w", err)
-		}
-		rowCount++
-		return true, nil
-	})
-	if err != nil {
-		// Clean up the index if population failed
-		_ = s.idxMgr.DropIndex(stmt.IndexName)
-		return nil, fmt.Errorf("populate index: %w", err)
+	if err := s.executor.createIndex(meta, stmt.IndexName, stmt.Columns, stmt.Unique, s.currentTx); err != nil {
+		return nil, err
 	}
 
 	return &Result{
@@ -674,30 +744,12 @@ func (s *Session) handleCreateIndex(stmt *ast.CreateIndexStmt) (*Result, error) 
 	}, nil
 }
 
-// buildIndexKeyForRow builds an index key from row values.
-func (s *Session) buildIndexKeyForRow(columns []string, values []catalog.Value, schema *catalog.Schema) ([]byte, error) {
-	if len(columns) == 1 {
-		col, idx := schema.ColumnByName(columns[0])
-		if col == nil {
-			return nil, fmt.Errorf("unknown column: %s", columns[0])
-		}
-		return planner.EncodeValueForIndex(values[idx])
+// findIndex resolves an index name in the current database.
+func (s *Session) findIndex(name string) (*btree.IndexMeta, error) {
+	if idx, err := s.idxMgr.GetIndex(catalog.Qualify(s.mtm.Catalog().Database(), name)); err == nil {
+		return idx, nil
 	}
-
-	// Composite index
-	var parts [][]byte
-	for _, colName := range columns {
-		col, idx := schema.ColumnByName(colName)
-		if col == nil {
-			return nil, fmt.Errorf("unknown column: %s", colName)
-		}
-		part, err := planner.EncodeValueForIndex(values[idx])
-		if err != nil {
-			return nil, err
-		}
-		parts = append(parts, part)
-	}
-	return btree.EncodeCompositeKey(parts...), nil
+	return s.idxMgr.GetIndex(name)
 }
 
 // handleDropIndex removes an index.
@@ -706,7 +758,11 @@ func (s *Session) handleDropIndex(stmt *ast.DropIndexStmt) (*Result, error) {
 		return nil, fmt.Errorf("index manager not configured")
 	}
 
-	if err := s.idxMgr.DropIndex(stmt.IndexName); err != nil {
+	idx, err := s.findIndex(stmt.IndexName)
+	if err == nil {
+		err = s.idxMgr.DropIndex(idx.Name)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("drop index: %w", err)
 	}
 
@@ -811,6 +867,9 @@ func (s *Session) handleDropUser(stmt *ast.DropUserStmt) (*Result, error) {
 		}
 	}
 
+	if err := s.disown(stmt.Username); err != nil {
+		return nil, fmt.Errorf("drop user: %w", err)
+	}
 	if err := s.userCat.DropUser(stmt.Username, stmt.IfExists); err != nil {
 		return nil, fmt.Errorf("drop user: %w", err)
 	}
@@ -877,7 +936,7 @@ func (s *Session) handleGrant(stmt *ast.GrantStmt) (*Result, error) {
 		}
 	}
 
-	if err := s.userCat.Grant(stmt.Username, stmt.TableName, auth.Priv(stmt.Privilege)); err != nil {
+	if err := s.userCat.Grant(stmt.Username, s.executor.qualify(stmt.TableName), auth.Priv(stmt.Privilege)); err != nil {
 		return nil, fmt.Errorf("grant: %w", err)
 	}
 
@@ -901,7 +960,7 @@ func (s *Session) handleRevoke(stmt *ast.RevokeStmt) (*Result, error) {
 		}
 	}
 
-	if err := s.userCat.Revoke(stmt.Username, stmt.TableName, auth.Priv(stmt.Privilege)); err != nil {
+	if err := s.userCat.Revoke(stmt.Username, s.executor.qualify(stmt.TableName), auth.Priv(stmt.Privilege)); err != nil {
 		return nil, fmt.Errorf("revoke: %w", err)
 	}
 
@@ -965,6 +1024,21 @@ func (s *Session) handleDropDatabase(stmt *ast.DropDatabaseStmt) (*Result, error
 		return nil, fmt.Errorf("cannot drop the currently selected database")
 	}
 
+	if s.dbMgr.DatabaseExists(stmt.Name) {
+		for _, meta := range s.mtm.Catalog().AllTables() {
+			if meta.Database != stmt.Name {
+				continue
+			}
+			if err := s.executor.dropTable(meta); err != nil {
+				return nil, fmt.Errorf("drop database: %w", err)
+			}
+		}
+		if s.procCat != nil {
+			if err := s.procCat.DropDatabase(stmt.Name); err != nil {
+				return nil, fmt.Errorf("drop database: %w", err)
+			}
+		}
+	}
 	if err := s.dbMgr.DropDatabase(stmt.Name, stmt.IfExists); err != nil {
 		return nil, fmt.Errorf("drop database: %w", err)
 	}
@@ -976,15 +1050,13 @@ func (s *Session) handleDropDatabase(stmt *ast.DropDatabaseStmt) (*Result, error
 func (s *Session) handleUseDatabase(stmt *ast.UseDatabaseStmt) (*Result, error) {
 	if s.dbMgr == nil {
 		// Even without dbMgr, allow switching if we just track the name
-		s.currentDatabase = stmt.Name
+		s.useDatabase(stmt.Name)
 		return &Result{Message: fmt.Sprintf("Database changed to %s", stmt.Name)}, nil
 	}
 
-	if !s.dbMgr.DatabaseExists(stmt.Name) {
-		return nil, fmt.Errorf("database %q does not exist", stmt.Name)
+	if err := s.SetCurrentDatabase(stmt.Name); err != nil {
+		return nil, err
 	}
-
-	s.currentDatabase = stmt.Name
 	return &Result{Message: fmt.Sprintf("Database changed to %s", stmt.Name)}, nil
 }
 
@@ -995,12 +1067,13 @@ func (s *Session) handleCreateTrigger(stmt *ast.CreateTriggerStmt) (*Result, err
 	}
 
 	// Verify the table exists
-	if _, err := s.mtm.Catalog().GetTable(stmt.TableName); err != nil {
+	meta, err := s.mtm.Catalog().GetTable(stmt.TableName)
+	if err != nil {
 		return nil, fmt.Errorf("table %q does not exist", stmt.TableName)
 	}
 
 	// Check if trigger already exists
-	if s.triggerCat.TriggerExists(stmt.Name, stmt.TableName) {
+	if s.triggerCat.TriggerExists(stmt.Name, meta.QualifiedName()) {
 		if stmt.IfNotExists {
 			return &Result{Message: fmt.Sprintf("trigger %q already exists (ignored)", stmt.Name)}, nil
 		}
@@ -1010,7 +1083,7 @@ func (s *Session) handleCreateTrigger(stmt *ast.CreateTriggerStmt) (*Result, err
 	// Convert AST timing/event to catalog timing/event
 	trigger := &catalog.TriggerMeta{
 		Name:         stmt.Name,
-		TableName:    stmt.TableName,
+		TableName:    meta.QualifiedName(),
 		Timing:       catalog.TriggerTiming(stmt.Timing),
 		Event:        catalog.TriggerEvent(stmt.Event),
 		ForEachRow:   stmt.ForEachRow,
@@ -1032,14 +1105,15 @@ func (s *Session) handleDropTrigger(stmt *ast.DropTriggerStmt) (*Result, error) 
 	}
 
 	// Check if trigger exists
-	if !s.triggerCat.TriggerExists(stmt.Name, stmt.TableName) {
+	table := s.executor.qualify(stmt.TableName)
+	if !s.triggerCat.TriggerExists(stmt.Name, table) {
 		if stmt.IfExists {
 			return &Result{Message: fmt.Sprintf("trigger %q does not exist (ignored)", stmt.Name)}, nil
 		}
 		return nil, fmt.Errorf("trigger %q does not exist on table %q", stmt.Name, stmt.TableName)
 	}
 
-	if err := s.triggerCat.DropTrigger(stmt.Name, stmt.TableName); err != nil {
+	if err := s.triggerCat.DropTrigger(stmt.Name, table); err != nil {
 		return nil, fmt.Errorf("drop trigger: %w", err)
 	}
 
@@ -1292,22 +1366,8 @@ func (s *Session) handleShow(stmt *ast.ShowStmt) (*Result, error) {
 		}, nil
 	default:
 		// For other SHOW types (TABLES, TRIGGERS, etc.), pass to executor
-		tx, shouldCommit, err := s.ensureTransaction()
-		if err != nil {
-			return nil, err
-		}
-		result, err := s.executor.Execute(stmt, tx)
-		if shouldCommit {
-			if s.lockMgr != nil {
-				s.lockMgr.ReleaseAll(tx.ID)
-			}
-			if err == nil {
-				_ = s.mtm.CommitTxn(tx.ID)
-			} else {
-				_ = s.mtm.AbortTxn(tx.ID)
-			}
-			s.currentTx = nil
-		}
-		return result, err
+		return s.runStatement(func(tx *txn.Transaction) (*Result, error) {
+			return s.executor.Execute(stmt, tx)
+		})
 	}
 }

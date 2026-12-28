@@ -3,6 +3,8 @@ package catalog
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"time"
 )
 
@@ -74,6 +76,10 @@ func EncodeRow(schema *Schema, values []Value) ([]byte, error) {
 			b := make([]byte, 8)
 			binary.LittleEndian.PutUint64(b, uint64(v.Timestamp.UnixNano()))
 			buf = append(buf, b...)
+		case TypeFloat64:
+			buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(v.Float64))
+		case TypeDate:
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(v.Date.Unix()))
 		case TypeText:
 			lenB := make([]byte, 4)
 			binary.LittleEndian.PutUint32(lenB, uint32(len(v.Text)))
@@ -84,148 +90,102 @@ func EncodeRow(schema *Schema, values []Value) ([]byte, error) {
 			binary.LittleEndian.PutUint32(lenB, uint32(len(v.JSON)))
 			buf = append(buf, lenB...)
 			buf = append(buf, []byte(v.JSON)...)
+		default:
+			return nil, fmt.Errorf("column %q: type %s cannot be stored", col.Name, col.Type)
 		}
 	}
 
 	return buf, nil
 }
 
+// errRowMismatch means that a row does not have the layout it was read with.
+var errRowMismatch = errors.New("row does not match its table's columns")
+
 // DecodeRow decodes bytes into values according to schema.
 func DecodeRow(schema *Schema, data []byte) ([]Value, error) {
 	numCols := len(schema.Columns)
 
-	// Handle rows that were written with fewer columns (before ALTER TABLE ADD COLUMN)
-	// First, determine the actual number of columns in the data
-	// Try different column counts starting from 1 up to numCols
-	actualCols := numCols
-	for testCols := 1; testCols <= numCols; testCols++ {
-		testBitmapSize := (testCols + 7) / 8
-		if len(data) >= testBitmapSize {
-			// Try to decode with this many columns
-			valid := true
-			testPos := testBitmapSize
-			testBitmap := data[:testBitmapSize]
-			for i := 0; i < testCols && valid; i++ {
-				isNull := (testBitmap[i/8] & (1 << (i % 8))) != 0
-				if isNull {
-					continue
-				}
-				if i >= len(schema.Columns) {
-					valid = false
-					break
-				}
-				switch schema.Columns[i].Type {
-				case TypeInt32:
-					testPos += 4
-				case TypeInt64, TypeTimestamp:
-					testPos += 8
-				case TypeBool:
-					testPos += 1
-				case TypeText, TypeJSON:
-					if testPos+4 > len(data) {
-						valid = false
-					} else {
-						length := int(binary.LittleEndian.Uint32(data[testPos : testPos+4]))
-						testPos += 4 + length
-					}
-				default:
-					valid = false
-				}
-				if testPos > len(data) {
-					valid = false
+	// Rows written before ALTER TABLE ADD COLUMN have fewer columns. The number
+	// is the largest one that accounts for every byte; trying that first means a
+	// row with all its columns is always read as such.
+	for _, datesLost := range []bool{false, true} {
+		for n := numCols; n >= 1; n-- {
+			values, ok := decodeColumns(schema, n, data, datesLost)
+			if !ok {
+				continue
+			}
+			for i := n; i < numCols; i++ {
+				col := schema.Columns[i]
+				if col.HasDefault && col.DefaultValue != nil {
+					values[i] = *col.DefaultValue
+				} else {
+					values[i] = Null(col.Type)
 				}
 			}
-			if valid && testPos == len(data) {
-				actualCols = testCols
-				break
-			}
+			return values, nil
 		}
 	}
+	if numCols == 0 {
+		return nil, nil
+	}
+	return nil, errRowMismatch
+}
 
-	// Decode using the actual number of columns in the data
-	actualBitmapSize := (actualCols + 7) / 8
-	if len(data) < actualBitmapSize {
-		return nil, errors.New("data too short for null bitmap")
+// decodeColumns decodes a row that has the first n columns of schema. It
+// returns false if data is not such a row. Up to version 2.0.0, a DATE was
+// marked as present without being written. With datesLost, data is read as one
+// of those rows, and its dates as NULL.
+func decodeColumns(schema *Schema, n int, data []byte, datesLost bool) ([]Value, bool) {
+	bitmapSize := (n + 7) / 8
+	if len(data) < bitmapSize {
+		return nil, false
+	}
+	bitmap, rest := data[:bitmapSize], data[bitmapSize:]
+	// A null bit past the last column means there are more columns.
+	if n%8 != 0 && bitmap[bitmapSize-1]>>(n%8) != 0 {
+		return nil, false
 	}
 
-	nullBitmap := data[:actualBitmapSize]
-	pos := actualBitmapSize
-
-	values := make([]Value, numCols)
-
-	// Decode existing columns
-	for i := 0; i < actualCols && i < len(schema.Columns); i++ {
-		col := schema.Columns[i]
-		isNull := (nullBitmap[i/8] & (1 << (i % 8))) != 0
-		if isNull {
+	values := make([]Value, len(schema.Columns))
+	for i, col := range schema.Columns[:n] {
+		if bitmap[i/8]&(1<<(i%8)) != 0 || datesLost && col.Type == TypeDate {
 			values[i] = Null(col.Type)
 			continue
 		}
+		size := col.Type.FixedWidth()
+		if size == 0 { // variable: a length, then the data
+			if len(rest) < 4 {
+				return nil, false
+			}
+			size = int(binary.LittleEndian.Uint32(rest))
+			rest = rest[4:]
+		}
+		if len(rest) < size {
+			return nil, false
+		}
+		field := rest[:size]
+		rest = rest[size:]
 
 		switch col.Type {
 		case TypeInt32:
-			if pos+4 > len(data) {
-				return nil, errors.New("unexpected end of data for INT32")
-			}
-			v := int32(binary.LittleEndian.Uint32(data[pos : pos+4]))
-			values[i] = NewInt32(v)
-			pos += 4
+			values[i] = NewInt32(int32(binary.LittleEndian.Uint32(field)))
 		case TypeInt64:
-			if pos+8 > len(data) {
-				return nil, errors.New("unexpected end of data for INT64")
-			}
-			v := int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
-			values[i] = NewInt64(v)
-			pos += 8
+			values[i] = NewInt64(int64(binary.LittleEndian.Uint64(field)))
+		case TypeFloat64:
+			values[i] = NewFloat64(math.Float64frombits(binary.LittleEndian.Uint64(field)))
 		case TypeBool:
-			if pos+1 > len(data) {
-				return nil, errors.New("unexpected end of data for BOOL")
-			}
-			values[i] = NewBool(data[pos] != 0)
-			pos += 1
+			values[i] = NewBool(field[0] != 0)
 		case TypeTimestamp:
-			if pos+8 > len(data) {
-				return nil, errors.New("unexpected end of data for TIMESTAMP")
-			}
-			nanos := int64(binary.LittleEndian.Uint64(data[pos : pos+8]))
-			values[i] = NewTimestamp(time.Unix(0, nanos))
-			pos += 8
+			values[i] = NewTimestamp(time.Unix(0, int64(binary.LittleEndian.Uint64(field))).UTC())
+		case TypeDate:
+			values[i] = NewDate(time.Unix(int64(binary.LittleEndian.Uint64(field)), 0).UTC())
 		case TypeText:
-			if pos+4 > len(data) {
-				return nil, errors.New("unexpected end of data for TEXT length")
-			}
-			length := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
-			pos += 4
-			if pos+length > len(data) {
-				return nil, errors.New("unexpected end of data for TEXT value")
-			}
-			values[i] = NewText(string(data[pos : pos+length]))
-			pos += length
+			values[i] = NewText(string(field))
 		case TypeJSON:
-			if pos+4 > len(data) {
-				return nil, errors.New("unexpected end of data for JSON length")
-			}
-			length := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
-			pos += 4
-			if pos+length > len(data) {
-				return nil, errors.New("unexpected end of data for JSON value")
-			}
-			values[i] = NewJSON(string(data[pos : pos+length]))
-			pos += length
+			values[i] = NewJSON(string(field))
 		default:
-			return nil, errors.New("unknown type")
+			return nil, false
 		}
 	}
-
-	// For newly added columns (not in the original row), set to NULL or default
-	for i := actualCols; i < numCols; i++ {
-		col := schema.Columns[i]
-		if col.HasDefault && col.DefaultValue != nil {
-			values[i] = *col.DefaultValue
-		} else {
-			values[i] = Null(col.Type)
-		}
-	}
-
-	return values, nil
+	return values, len(rest) == 0
 }

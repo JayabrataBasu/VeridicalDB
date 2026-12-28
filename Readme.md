@@ -8,9 +8,9 @@ A modern, embeddable database engine built from scratch in Go.
 
 VeridicalDB supports both row-based (heap) and columnar storage, MVCC transactions, SQL queries, and is designed for both embedded and client-server use cases.
 
-## Current Status: Production Ready Features ✅
+## Current Status
 
-VeridicalDB has evolved significantly beyond the initial roadmap. The database now supports a comprehensive set of SQL features, advanced storage engines, and enterprise-grade capabilities.
+VeridicalDB has evolved significantly beyond the initial roadmap and supports a comprehensive set of SQL features and storage engines (see below for what's implemented vs. planned). It has not had a formal production audit and two previously-shipped subsystems (replication, partitioning) were since removed as dead code — see the Roadmap table and `2026roadmap.md` for current, honest status.
 
 ## Features
 
@@ -25,7 +25,7 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 - **MVCC (Multi-Version Concurrency Control)**: Non-blocking reads, snapshot isolation
 - **ACID Compliance**: Atomicity, Consistency, Isolation, Durability
 - **Lock Manager**: Row-level locking with deadlock detection
-- **Transaction Isolation Levels**: Read Committed, Repeatable Read, Serializable
+- **Transaction Isolation Levels**: every transaction reads from one snapshot (Repeatable Read); Serializable is not supported
 
 ### 📊 SQL Support
 
@@ -65,10 +65,10 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 
 ### 📋 Data Types
 
-- **Numeric**: `INT`, `BIGINT`, `FLOAT`, `DOUBLE`
+- **Numeric**: `INT`, `BIGINT`, `FLOAT` (also `REAL`, `DOUBLE`); no exact `DECIMAL`
 - **Text**: `TEXT`, `VARCHAR`
 - **Boolean**: `BOOL`
-- **Date/Time**: `TIMESTAMP`, `DATE`, `TIME`
+- **Date/Time**: `TIMESTAMP`, `DATE`
 - **JSON**: Native JSON support with operators
 - **Arrays**: Array types (planned)
 
@@ -82,12 +82,12 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 #### String Functions
 
 - `UPPER()`, `LOWER()`, `LENGTH()`, `CONCAT()`
-- `SUBSTRING()`, `TRIM()`, `REPLACE()` (planned)
+- `SUBSTRING()`, `TRIM()`, `REPLACE()`
 
 #### Mathematical Functions
 
 - `ABS()`, `ROUND()`, `FLOOR()`, `CEIL()`
-- `SQRT()`, `POWER()`, `LOG()` (planned)
+- `SQRT()`, `POWER()`, `MOD()`; `LOG()` (planned)
 
 #### Date/Time Functions
 
@@ -103,7 +103,7 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 #### JSON Operators
 
 - JSON column storage and querying
-- JSON path operators (planned)
+- `->`, `->>`, `#>`
 
 ### 🏗️ Indexing & Performance
 
@@ -116,24 +116,27 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 ### 🔒 Security & Access Control
 
 - **User Management**: Create, alter, drop users with password authentication
-- **Role-Based Access Control**: GRANT/REVOKE permissions on databases, tables, views
-- **Authentication**: Password-based authentication
+- **Role-Based Access Control**: GRANT/REVOKE permissions on tables, enforced on `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` on every table a statement touches
+- **Authentication**: pgwire performs a real password handshake against the user catalog for every connection (added after this was found unenforced in an internal audit — see `CHANGELOG.md`). The local REPL/TUI remain unauthenticated by design, same trust boundary as local filesystem access to the data directory.
 - **TLS/SSL Encryption**: Secure client connections with TLS 1.2/1.3 support
 - **Mutual TLS (mTLS)**: Optional client certificate authentication
-- **Authorization**: Table-level and column-level permissions (planned)
+- **Authorization**: Table-level only; column-level permissions are planned, not implemented
 
 ### 📈 Observability & Monitoring
 
 - **System Catalog**: `information_schema` tables for metadata queries
-- **Performance Metrics**: Query execution statistics, buffer pool metrics
+- **Prometheus-format metrics**: `veridicaldb --serve` exposes `/metrics` on the observability port (8081 by default, `server.observability_port` in config), composed from `pkg/observability`'s own stats plus the shard coordinator's metrics when sharding is enabled. `pkg/vacuum`/`pkg/backup` generate Prometheus text too, but aren't wired into the live `/metrics` output yet — they're one-off CLI commands, not running daemons in the server process.
+- **pprof**: integrated — `/debug/pprof/*` on the same observability port under `--serve`.
+- **Health checks**: `/health`, `/ready`, `/live` on the observability port under `--serve`.
+- **EXPLAIN ANALYZE**: re-executes the query and reports real row counts; no per-node timing/buffers yet.
 - **Logging**: Structured logging with configurable levels
 - **Health Checks**: Database connectivity and performance monitoring
 
 ### 🔄 Replication & High Availability
 
-- **Primary-Replica Replication**: Asynchronous replication with failover
 - **WAL (Write-Ahead Logging)**: Crash recovery and point-in-time recovery
-- **Backup & Restore**: Logical backups with `pg_dump` compatibility (planned)
+- **Backup & Restore**: Physical basebackup + WAL-archive PITR (see `OPERATIONS.md`); logical backups with `pg_dump` compatibility (planned)
+- **Primary-Replica Replication**: *Not shipped.* An earlier `pkg/replication` implementation was removed as dead code (never wired into a running binary) during the P2 structural cleanup — see `CHANGELOG.md`'s "Unreleased" entry. Treat replication/failover as unimplemented until a concrete rebuild is scoped.
 
 ### 🛠️ Developer Experience
 
@@ -146,7 +149,7 @@ VeridicalDB has evolved significantly beyond the initial roadmap. The database n
 
 ### 📚 Advanced Features
 
-- **Partitioning**: Table partitioning by range, hash, list
+- **Partitioning**: *Not shipped.* An earlier `pkg/partition` implementation was removed as dead code during the P2 structural cleanup (see `CHANGELOG.md`) and is not currently planned.
 - **Foreign Keys**: Referential integrity with CASCADE/RESTRICT actions
 - **Check Constraints**: Column and table-level constraints
 - **Sequences**: Auto-incrementing sequences
@@ -198,6 +201,14 @@ go build -o build/veridicaldb ./cmd/veridicaldb
 ```bash
 # Start the interactive shell
 ./build/veridicaldb --config veridicaldb.yaml
+
+# Or start the Terminal UI
+./build/veridicaldb --tui --config veridicaldb.yaml
+
+# Or start the PostgreSQL wire-protocol network server, with
+# /metrics, /health, /ready, /live, and pprof on the observability
+# port (8081 by default, server.observability_port in config)
+./build/veridicaldb --serve --config veridicaldb.yaml
 ```
 
 You'll see:
@@ -210,7 +221,7 @@ You'll see:
     \  /  __/ |   | | (_| | | (_| (_| | | |_| | |_) |
      \/ \___|_|   |_|\__,_|_|\___\__,_|_|____/|____/ 
 
-    Version 0.1.0-beta - All Stages Complete
+    Version 2.0.0 (Halcyon)
     Type HELP; or \? for available commands
 
 veridicaldb> 
@@ -340,8 +351,7 @@ VeridicalDB supports a comprehensive set of SQL commands across all major catego
 - **BEGIN** - Start transactions
 - **COMMIT** - Save transaction changes
 - **ROLLBACK** - Undo transaction changes
-- **SAVEPOINT** - Create transaction checkpoints
-- **RELEASE SAVEPOINT** - Remove checkpoints
+- **SAVEPOINT** - Not supported
 
 ### Procedural Language (PL/SQL)
 
@@ -354,26 +364,26 @@ VeridicalDB supports a comprehensive set of SQL commands across all major catego
 
 ### Advanced SQL Features List
 
-- **Set Operations**: UNION, INTERSECT, EXCEPT with ALL/DISTINCT
+- **Set Operations**: UNION, INTERSECT, EXCEPT, each with ALL
 - **Aggregate Functions**: COUNT, SUM, AVG, MIN, MAX
 - **Grouping**: GROUP BY with HAVING clauses
 - **Conditional Logic**: CASE WHEN expressions
 - **NULL Handling**: COALESCE, NULLIF, IS NULL/IS NOT NULL
 - **Pattern Matching**: LIKE, ILIKE with wildcards
 - **Range Queries**: BETWEEN, IN, NOT IN
-- **Type Casting**: CAST and :: operators
+- **Type Casting**: CAST
 - **String Functions**: CONCAT, SUBSTR, UPPER, LOWER, LENGTH
 - **Math Functions**: ABS, ROUND, CEIL, FLOOR, POWER
 - **Date/Time Functions**: NOW, CURRENT_DATE, EXTRACT
-- **JSON Operations**: JSON_EXTRACT, JSON operators (->, ->>, #>)
-- **Full-Text Search**: MATCH AGAINST with analyzers
+- **JSON Operations**: JSON operators (->, ->>, #>)
+- **Full-Text Search**: `@@` operator
 
 ### System Commands
 
 - **SHOW DATABASES** - List all databases
 - **SHOW TABLES** - List tables in current database
 - **SHOW CREATE TABLE** - Display table DDL
-- **DESCRIBE** - Show table structure
+- **\d table** - Show table structure (REPL)
 - **EXPLAIN** - Show query execution plans
 - **HELP** or **\?** - Display help information
 
@@ -391,7 +401,7 @@ VeridicalDB can be configured via:
      data_dir: ./data
      page_size: 8192
      buffer_pool_mb: 128
-   log:
+   logging:
      level: info
      format: text
    ```
@@ -459,39 +469,41 @@ make test-coverage
 ```go
 VeridicalDB/
 ├── cmd/
-│   ├── server/           # Server binary
-│   └── veridicaldb/      # CLI binary entry point
+│   └── veridicaldb/      # Single CLI binary: REPL (default), TUI (--tui), network
+│                          #   server (--serve: pgwire + /metrics, /health, /ready,
+│                          #   /live, pprof), plus backup/vacuum utilities. This is
+│                          #   what `make build` and the Dockerfile ship.
 ├── internal/
 │   ├── cli/              # REPL and command handling
-│   ├── config/           # Configuration management
-│   └── logger/           # Structured logging
+│   └── tui/              # Bubble Tea terminal UI
 ├── pkg/
-│   ├── auth/             # Authentication & authorization
+│   ├── auth/             # Authentication & authorization (bcrypt)
+│   ├── backup/           # Basebackup, WAL archiving, PITR restore
 │   ├── btree/            # B+ tree implementation
 │   ├── catalog/          # Metadata management & schema
-│   ├── cli/              # Command-line interface
 │   ├── config/           # Configuration parsing
+│   ├── engine/           # Open/NewSession/Close — single assembly point
 │   ├── fts/              # Full-text search
 │   ├── lock/             # Lock manager
-│   ├── log/              # Write-ahead logging
-│   ├── net/              # Network protocols
-│   ├── observability/    # Metrics & monitoring
-│   ├── partition/        # Table partitioning
-│   ├── pgwire/           # PostgreSQL wire protocol
-│   ├── replication/      # Replication system
+│   ├── log/              # Structured logging
+│   ├── observability/    # System-catalog queries, metrics generators
+│   ├── pgwire/           # PostgreSQL wire protocol (+ TLS/mTLS)
 │   ├── shard/            # Sharding support
-│   ├── sql/              # SQL parser & executor
-│   ├── storage/          # Storage engines
-│   ├── txn/              # Transaction manager
+│   ├── sql/              # SQL parser (token/lex/ast/parse), planner, exec
+│   ├── stats/            # Table/column statistics for the query planner
+│   ├── storage/          # Storage engines (heap + columnar)
+│   ├── txn/              # Transaction manager (MVCC)
+│   ├── vacuum/           # Autovacuum daemon
 │   └── wal/              # WAL implementation
 ├── scripts/
 │   ├── smoke_test.sh     # Comprehensive test suite
 │   └── release.sh        # Release automation
-├── test_data/            # Test fixtures
 ├── Makefile
-├── Roadmap.md
+├── 2026roadmap.md
 └── README.md
 ```
+
+**Note:** `pkg/cli`, `pkg/display`, `pkg/net`, `pkg/partition`, and `pkg/replication` existed previously but were removed as unreachable dead code (never wired into a binary) during the P2 structural cleanup — see `CHANGELOG.md`'s "Unreleased" entry. They are not present in the current tree.
 
 ## Roadmap
 
@@ -507,14 +519,14 @@ VeridicalDB/
 | 7 | WAL & Recovery | ✅ Complete |
 | 8 | Columnar Storage | ✅ Complete |
 | 9 | Advanced SQL Features (JOINs, CTEs, Window Functions) | ✅ Complete |
-| 10 | Replication & High Availability | ✅ Complete |
+| 10 | Replication & High Availability | ❌ Not shipped (removed as dead code; see `CHANGELOG.md`) |
 | 11 | Full-Text Search & JSON Support | ✅ Complete |
 | 12 | Stored Procedures & Triggers | ✅ Complete |
-| 13 | Observability & Monitoring | ✅ Complete |
-| 14 | Enterprise Features (Partitioning, Security) | ✅ Complete |
-| 15 | Polish & Production Readiness | ✅ Complete |
+| 13 | Observability & Monitoring | 🟡 Partial — `/metrics`, `/health`, `/ready`, `/live`, and pprof are live under `veridicaldb --serve`; `EXPLAIN ANALYZE` re-executes and reports row counts but has no per-node timing; vacuum/backup metrics aren't yet composed into the live `/metrics` output |
+| 14 | Enterprise Features (Partitioning, Security) | 🟡 Partial — Security (auth/TLS/RBAC) complete; Partitioning not shipped (removed as dead code) |
+| 15 | Polish & Production Readiness | 🟡 Ongoing — see `2026roadmap.md` for the current, maintained gap list |
 
-**Note**: The project has exceeded the original roadmap scope. All major database features are now implemented and tested.
+**Note**: The project has exceeded the *original* roadmap scope in SQL feature coverage, but not every stage above is fully delivered — see `2026roadmap.md` for the actively-maintained list of what's done vs. outstanding (logical replication, GIN/GiST indexes, materialized views, extensions, 2PC, and parallel query are all still unimplemented).
 
 ## License
 
