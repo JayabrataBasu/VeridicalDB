@@ -19,6 +19,12 @@ type Expression interface {
 	exprNode()
 }
 
+// CheckDef is a CHECK constraint.
+type CheckDef struct {
+	Name string // or nothing, for a name made from the table's
+	Expr Expression
+}
+
 // ColumnDef represents a column definition in CREATE TABLE.
 type ColumnDef struct {
 	Name             string
@@ -30,10 +36,11 @@ type ColumnDef struct {
 	HasDefault       bool
 	Default          Expression // literal value or NULL
 	AutoIncrement    bool
-	Check            Expression // CHECK constraint expression
-	CheckExprStr     string     // Original CHECK expression string for storage
-	ReferencesTable  string     // Referenced table for inline FK
-	ReferencesColumn string     // Referenced column for inline FK
+	Checks           []CheckDef
+	ReferencesTable  string // Referenced table for inline FK
+	ReferencesColumn string // Referenced column for inline FK
+	OnDelete         string // Of the inline FK; see ForeignKeyDef
+	OnUpdate         string
 }
 
 // ForeignKeyDef represents a foreign key constraint.
@@ -41,7 +48,16 @@ type ForeignKeyDef struct {
 	ConstraintName string   // Optional constraint name
 	Columns        []string // Columns in the current table
 	RefTable       string   // Referenced table name
-	RefColumns     []string // Referenced columns in the other table
+	RefColumns     []string // Referenced columns in the other table; empty for its primary key
+	OnDelete       string   // "CASCADE", "SET NULL" or, for an error, ""
+	OnUpdate       string   // likewise, when the key that is referred to changes
+}
+
+// UniqueDef represents a table-level PRIMARY KEY or UNIQUE constraint.
+type UniqueDef struct {
+	Name    string // optional
+	Columns []string
+	Primary bool
 }
 
 // PartitionType represents the type of partitioning.
@@ -82,6 +98,9 @@ type CreateTableStmt struct {
 	TableName     string
 	Columns       []ColumnDef
 	ForeignKeys   []ForeignKeyDef
+	Uniques       []UniqueDef
+	Checks        []CheckDef
+	IfNotExists   bool
 	StorageType   string         // "ROW" (default) or "COLUMN"
 	PartitionSpec *PartitionSpec // Optional partition specification
 }
@@ -91,6 +110,9 @@ func (s *CreateTableStmt) statementNode() {}
 // DropTableStmt represents DROP TABLE statement.
 type DropTableStmt struct {
 	TableName string
+	Others    []string // DROP TABLE a, b
+	IfExists  bool
+	Cascade   bool // also drop foreign keys that refer to it
 }
 
 func (s *DropTableStmt) statementNode() {}
@@ -101,6 +123,8 @@ type CreateIndexStmt struct {
 	TableName string
 	Columns   []string
 	Unique    bool
+
+	IfNotExists bool
 }
 
 func (s *CreateIndexStmt) statementNode() {}
@@ -108,24 +132,89 @@ func (s *CreateIndexStmt) statementNode() {}
 // DropIndexStmt represents DROP INDEX statement.
 type DropIndexStmt struct {
 	IndexName string
+	IfExists  bool
 }
 
 func (s *DropIndexStmt) statementNode() {}
 
 // InsertStmt represents INSERT INTO statement.
 type InsertStmt struct {
+	With       *WithClause
 	TableName  string
+	TableAlias string            // INSERT INTO t AS x
 	Columns    []string          // optional column list
 	ValuesList [][]Expression    // multiple rows: INSERT INTO t VALUES (...), (...), ...
 	Select     *SelectStmt       // INSERT INTO t SELECT ...
 	OnConflict *OnConflictClause // optional ON CONFLICT clause
+	Returning  []SelectColumn    // optional RETURNING list
 }
+
+// SequenceOptions are what CREATE and ALTER SEQUENCE say.
+type SequenceOptions struct {
+	Type                       catalog.DataType // or TypeUnknown
+	Start, Increment, Min, Max *int64
+	NoMin, NoMax               bool
+	Cycle                      *bool
+	Restart                    bool
+	RestartWith                *int64 // otherwise with the start value
+	Owned                      bool   // OWNED BY is given, with NONE if there are no names
+	OwnerTable, OwnerColumn    string
+}
+
+// CreateSequenceStmt is CREATE SEQUENCE.
+type CreateSequenceStmt struct {
+	Name        string
+	IfNotExists bool
+	Options     SequenceOptions
+}
+
+func (s *CreateSequenceStmt) statementNode() {}
+
+// AlterSequenceStmt is ALTER SEQUENCE.
+type AlterSequenceStmt struct {
+	Name     string
+	IfExists bool
+	Options  SequenceOptions
+}
+
+func (s *AlterSequenceStmt) statementNode() {}
+
+// DropSequenceStmt is DROP SEQUENCE.
+type DropSequenceStmt struct {
+	Names    []string
+	IfExists bool
+}
+
+func (s *DropSequenceStmt) statementNode() {}
+
+// CopyStmt is COPY. Only a server that talks to the client can run it.
+type CopyStmt struct {
+	TableName string
+	Columns   []string  // of the table; none means all
+	Query     Statement // instead of a table
+	From      bool      // FROM STDIN, otherwise TO STDOUT
+
+	Format                         string  // text, csv or binary
+	Delimiter, Null, Quote, Escape *string // the parser fills in the defaults
+	Header, MatchHeader            bool
+	QuoteAll                       bool // FORCE_QUOTE *
+	QuoteColumns                   []string
+}
+
+func (s *CopyStmt) statementNode() {}
+
+// DefaultExpr is DEFAULT in place of a value to store.
+type DefaultExpr struct{}
+
+func (e *DefaultExpr) exprNode() {}
 
 // OnConflictClause represents ON CONFLICT ... DO UPDATE/NOTHING
 type OnConflictClause struct {
 	ConflictColumns []string     // columns that define the conflict (usually PK or unique)
+	Constraint      string       // ON CONFLICT ON CONSTRAINT name
 	DoNothing       bool         // ON CONFLICT DO NOTHING
 	UpdateSet       []Assignment // ON CONFLICT DO UPDATE SET ...
+	Where           Expression   // DO UPDATE ... WHERE
 }
 
 func (s *InsertStmt) statementNode() {}
@@ -137,19 +226,49 @@ type SelectStmt struct {
 	DistinctOn   []string    // SELECT DISTINCT ON (col1, col2) - PostgreSQL style
 	Columns      []SelectColumn
 	TableName    string
-	TableAlias   string       // optional table alias (FROM table AS t)
-	Joins        []JoinClause // JOIN clauses
+	TableAlias   string         // optional table alias (FROM table AS t)
+	Function     *TableFunction // if not nil, what gives the rows instead of a table
+	Joins        []JoinClause   // JOIN clauses
 	Where        Expression
 	GroupBy      []string      // column names for simple GROUP BY
+	GroupExprs   []Expression  // if not nil, what is meant by each "" in GroupBy
 	GroupingSets []GroupingSet // GROUPING SETS, CUBE, ROLLUP
 	Having       Expression    // HAVING condition
 	OrderBy      []OrderByClause
 	Limit        *int64     // nil means no limit (static value)
-	LimitExpr    Expression // LIMIT expression (for subqueries)
+	LimitExpr    Expression // LIMIT, if not a plain number
 	Offset       *int64     // nil means no offset
+	OffsetExpr   Expression // OFFSET, if not a plain number
+	Lock         *RowLock   // FOR UPDATE and the like, or nil
+}
+
+// RowLock says that the rows found are to be locked until the transaction ends.
+type RowLock struct {
+	Of         []string // names or aliases of the tables meant; nil means all
+	SkipLocked bool     // leave out rows that are locked, instead of waiting
+	NoWait     bool     // fail if a row is locked
 }
 
 func (s *SelectStmt) statementNode() {}
+
+// ReturnsSet reports whether a function returns rows instead of a value.
+func ReturnsSet(function string) bool {
+	switch function {
+	case "UNNEST", "GENERATE_SERIES", "GENERATE_SUBSCRIPTS":
+		return true
+	}
+	return false
+}
+
+// TableFunction is a function that returns rows, in a FROM clause:
+// GENERATE_SERIES, GENERATE_SUBSCRIPTS or UNNEST.
+type TableFunction struct {
+	Name    string
+	Args    []Expression
+	Columns []string // names of the columns, as far as they are given
+
+	Ordinality bool // WITH ORDINALITY: with a column that numbers the rows
+}
 
 // GroupingSet represents a single grouping set (list of columns to group by together).
 // For CUBE(a,b), this expands to: (), (a), (b), (a,b)
@@ -174,6 +293,8 @@ type JoinClause struct {
 	TableName  string      // table to join (for regular joins)
 	TableAlias string      // optional table alias
 	Condition  Expression  // ON condition (nil for CROSS JOIN)
+	Using      []string    // USING (columns)
+	Natural    bool        // USING all columns that both sides have
 	Lateral    bool        // true for LATERAL joins
 	Subquery   *SelectStmt // subquery for derived table joins (especially LATERAL)
 }
@@ -181,7 +302,7 @@ type JoinClause struct {
 // SelectColumn represents a column in SELECT.
 type SelectColumn struct {
 	Star       bool           // true if *
-	Name       string         // column name if not star
+	Name       string         // column name; with Star, the t of t.* or nothing
 	Aggregate  *AggregateFunc // aggregate function if present
 	Expression Expression     // general expression (CASE, arithmetic, functions, etc.)
 	Alias      string         // optional alias (AS name)
@@ -196,18 +317,21 @@ type AggregateFunc struct {
 
 // OrderByClause represents an ORDER BY column with direction.
 type OrderByClause struct {
-	Column string
-	Desc   bool // true for DESC, false for ASC (default)
+	Column     string
+	Expr       Expression // if not nil, what to order by instead of Column
+	Desc       bool       // true for DESC, false for ASC (default)
+	NullsFirst bool
 }
 
 // UpdateStmt represents UPDATE statement.
 type UpdateStmt struct {
+	With        *WithClause
 	TableName   string
 	TableAlias  string // optional alias for target table
 	Assignments []Assignment
-	FromTable   string // UPDATE ... FROM table (PostgreSQL style)
-	FromAlias   string // alias for FROM table
+	From        *SelectStmt // FROM: a query without a list of columns, or nil
 	Where       Expression
+	Returning   []SelectColumn // optional RETURNING list
 }
 
 func (s *UpdateStmt) statementNode() {}
@@ -220,11 +344,12 @@ type Assignment struct {
 
 // DeleteStmt represents DELETE statement.
 type DeleteStmt struct {
+	With       *WithClause
 	TableName  string
-	TableAlias string // optional alias for target table
-	UsingTable string // DELETE ... USING table (PostgreSQL style)
-	UsingAlias string // alias for USING table
+	TableAlias string      // optional alias for target table
+	From       *SelectStmt // USING: a query without a list of columns, or nil
 	Where      Expression
+	Returning  []SelectColumn // optional RETURNING list
 }
 
 func (s *DeleteStmt) statementNode() {}
@@ -234,6 +359,7 @@ func (s *DeleteStmt) statementNode() {}
 // LiteralExpr represents a literal value (int, string, bool, null).
 type LiteralExpr struct {
 	Value catalog.Value
+	Elem  catalog.DataType // of the elements, if it is an array
 }
 
 func (e *LiteralExpr) exprNode() {}
@@ -267,6 +393,7 @@ type InExpr struct {
 	Left     Expression   // column or expression being tested
 	Values   []Expression // list of values to check against (if not subquery)
 	Subquery *SelectStmt  // subquery to check against (if not values)
+	Array    Expression   // array to check against, in the text form {1,2}: = ANY($1)
 	Not      bool         // true for NOT IN
 }
 
@@ -300,10 +427,20 @@ type FunctionExpr struct {
 
 func (e *FunctionExpr) exprNode() {}
 
+// Names of the functions that stand for the ORDER BY inside the parentheses of
+// an aggregate function, as further arguments.
+const (
+	AggregateOrder     = "ORDER BY"
+	AggregateOrderDesc = "ORDER BY DESC"
+)
+
 // Transaction statements
 
 // BeginStmt represents BEGIN statement.
-type BeginStmt struct{}
+type BeginStmt struct {
+	ReadOnly  *bool  // nil if not given
+	Isolation string // "read committed", "repeatable read" or, if not given, ""
+}
 
 func (s *BeginStmt) statementNode() {}
 
@@ -317,16 +454,45 @@ type RollbackStmt struct{}
 
 func (s *RollbackStmt) statementNode() {}
 
+// SavepointStmt represents SAVEPOINT, RELEASE and ROLLBACK TO.
+type SavepointStmt struct {
+	Action string // "SAVEPOINT", "RELEASE" or "ROLLBACK TO"
+	Name   string
+}
+
+func (s *SavepointStmt) statementNode() {}
+
+// SetStmt represents SET name = value, RESET name and DISCARD ALL.
+type SetStmt struct {
+	Name  string // lower case
+	Value string // empty for the default
+	Reset bool
+	Also  *SetStmt // set by the same statement
+}
+
+func (s *SetStmt) statementNode() {}
+
 // AlterTableStmt represents ALTER TABLE statement.
 type AlterTableStmt struct {
-	TableName      string
-	Action         string     // "ADD COLUMN", "DROP COLUMN", "RENAME TO", "RENAME COLUMN", "ADD CONSTRAINT"
-	ColumnDef      *ColumnDef // for ADD COLUMN
-	ColumnName     string     // for DROP COLUMN or RENAME COLUMN (old name)
-	NewName        string     // for RENAME TO or RENAME COLUMN (new name)
-	ConstraintName string     // for ADD CONSTRAINT (e.g., constraint name)
-	ConstraintType string     // for ADD CONSTRAINT (e.g., "UNIQUE")
-	ConstraintCols []string   // for ADD CONSTRAINT (columns involved)
+	TableName string
+	// Action is "ADD COLUMN", "DROP COLUMN", "RENAME TO", "RENAME COLUMN",
+	// "ADD CONSTRAINT", "DROP CONSTRAINT", "SET NOT NULL", "DROP NOT NULL",
+	// "SET DEFAULT", "DROP DEFAULT" or "SET TYPE".
+	Action         string
+	IfNotExists    bool             // for ADD COLUMN
+	ColumnDef      *ColumnDef       // for ADD COLUMN
+	ColumnName     string           // for DROP COLUMN or RENAME COLUMN (old name)
+	NewName        string           // for RENAME TO or RENAME COLUMN (new name)
+	ConstraintName string           // for ADD CONSTRAINT (e.g., constraint name)
+	ConstraintType string           // for ADD CONSTRAINT (e.g., "UNIQUE")
+	ConstraintCols []string         // for ADD CONSTRAINT (columns involved)
+	Constraint     *CreateTableStmt // for ADD CONSTRAINT: a table with nothing else
+	Default        Expression       // for SET DEFAULT
+	NewType        ColumnDef        // for SET TYPE: only the type and length count
+	Using          Expression       // for SET TYPE: the new value, if not the old one converted
+	IfExists       bool             // for DROP COLUMN and DROP CONSTRAINT
+	Cascade        bool             // for DROP COLUMN
+	Then           *AlterTableStmt  // the next action, if there are several
 }
 
 func (s *AlterTableStmt) statementNode() {}
@@ -340,7 +506,7 @@ func (s *TruncateTableStmt) statementNode() {}
 
 // ShowStmt represents SHOW statements (SHOW TABLES, SHOW CREATE TABLE).
 type ShowStmt struct {
-	ShowType  string // "TABLES", "CREATE TABLE"
+	ShowType  string // "TABLES", "CREATE TABLE", ... or "SETTING", whose name is TableName
 	TableName string // for SHOW CREATE TABLE
 }
 
@@ -394,6 +560,8 @@ func (e *IsNullExpr) exprNode() {}
 type CastExpr struct {
 	Expr       Expression
 	TargetType catalog.DataType
+	Length     int              // of VARCHAR(n), or 0
+	Elem       catalog.DataType // of an array's elements; TargetType is then TEXT
 }
 
 func (e *CastExpr) exprNode() {}
@@ -448,9 +616,19 @@ type UnionStmt struct {
 	OrderBy []OrderByClause
 	Limit   *int64
 	Offset  *int64
+
+	LimitExpr, OffsetExpr Expression // if not plain numbers
 }
 
 func (s *UnionStmt) statementNode() {}
+
+// CreateExtensionStmt represents CREATE EXTENSION. What the extensions that are
+// accepted provide is built in.
+type CreateExtensionStmt struct {
+	Name string
+}
+
+func (s *CreateExtensionStmt) statementNode() {}
 
 // CreateViewStmt represents CREATE VIEW statement.
 type CreateViewStmt struct {
@@ -458,6 +636,7 @@ type CreateViewStmt struct {
 	Columns   []string    // optional column aliases
 	Query     *SelectStmt // the SELECT that defines the view
 	OrReplace bool        // CREATE OR REPLACE VIEW
+	Text      string      // the SELECT as written
 }
 
 func (s *CreateViewStmt) statementNode() {}
@@ -475,6 +654,7 @@ func (s *DropViewStmt) statementNode() {}
 // and subqueries in IN: SELECT * FROM t WHERE x IN (SELECT y FROM t2)
 type SubqueryExpr struct {
 	Query *SelectStmt
+	Array bool // ARRAY(SELECT ...): all rows, as an array
 }
 
 func (e *SubqueryExpr) exprNode() {}
@@ -516,6 +696,7 @@ func (e *WindowFuncExpr) exprNode() {}
 // WHEN MATCHED THEN UPDATE SET ...
 // WHEN NOT MATCHED THEN INSERT (...) VALUES (...)
 type MergeStmt struct {
+	With        *WithClause
 	TargetTable string            // target table to merge into
 	TargetAlias string            // optional alias for target table
 	SourceTable string            // source table name (mutually exclusive with SourceQuery)
@@ -550,6 +731,26 @@ type CTE struct {
 	Query      *SelectStmt // simple SELECT query (if not UNION)
 	UnionQuery *UnionStmt  // UNION query (for recursive CTEs)
 	Recursive  bool        // true for recursive CTE
+	Change     Statement   // INSERT, UPDATE or DELETE instead of a query
+}
+
+// WithOf returns the WITH clause of a statement, or nil.
+func WithOf(stmt Statement) *WithClause {
+	switch s := stmt.(type) {
+	case *SelectStmt:
+		return s.With
+	case *UnionStmt:
+		return s.With
+	case *InsertStmt:
+		return s.With
+	case *UpdateStmt:
+		return s.With
+	case *DeleteStmt:
+		return s.With
+	case *MergeStmt:
+		return s.With
+	}
+	return nil
 }
 
 // WithClause represents the WITH clause containing one or more CTEs.
@@ -577,7 +778,7 @@ func (s *ExecuteStmt) statementNode() {}
 
 // DeallocateStmt represents DEALLOCATE statement.
 type DeallocateStmt struct {
-	Name string
+	Name string // empty for ALL
 }
 
 func (s *DeallocateStmt) statementNode() {}
@@ -620,23 +821,22 @@ type AlterUserStmt struct {
 
 func (s *AlterUserStmt) statementNode() {}
 
-// GrantStmt represents GRANT statement (basic version).
-// GRANT privilege ON table TO user
-type GrantStmt struct {
-	Privilege string // SELECT, INSERT, UPDATE, DELETE, ALL
-	TableName string
-	Username  string
+// Privileges is what GRANT and REVOKE are about.
+type Privileges struct {
+	Names     []string // SELECT, INSERT, UPDATE, DELETE, or only ALL
+	Tables    []string
+	AllTables bool   // instead of Tables: all of the current database
+	Other     string // instead: SCHEMA, DATABASE or SEQUENCE, which all users may use
+	Users     []string
 }
+
+// GrantStmt is GRANT privilege, ... ON table, ... TO user, ...
+type GrantStmt struct{ Privileges }
 
 func (s *GrantStmt) statementNode() {}
 
-// RevokeStmt represents REVOKE statement (basic version).
-// REVOKE privilege ON table FROM user
-type RevokeStmt struct {
-	Privilege string
-	TableName string
-	Username  string
-}
+// RevokeStmt is REVOKE privilege, ... ON table, ... FROM user, ...
+type RevokeStmt struct{ Privileges }
 
 func (s *RevokeStmt) statementNode() {}
 
@@ -698,9 +898,11 @@ type CreateTriggerStmt struct {
 	Name         string
 	TableName    string
 	Timing       TriggerTiming
-	Event        TriggerEvent
-	ForEachRow   bool   // true = FOR EACH ROW, false = FOR EACH STATEMENT
-	FunctionName string // The trigger function to execute
+	Event        TriggerEvent // the first of Events
+	Events       []TriggerEvent
+	When         Expression // or nil
+	ForEachRow   bool       // true = FOR EACH ROW, false = FOR EACH STATEMENT
+	FunctionName string     // The trigger function to execute
 	FunctionArgs []Expression
 	IfNotExists  bool
 }
@@ -827,148 +1029,122 @@ type PLStatement interface {
 	plStmtNode()
 }
 
-// PLBlock represents a BEGIN...END block in PL/pgSQL.
+// PLBlock is [DECLARE ...] BEGIN ... [EXCEPTION ...] END.
 type PLBlock struct {
-	Declarations      []PLVarDecl          // DECLARE section variables
-	Statements        []PLStatement        // Statements in the block
-	ExceptionHandlers []PLExceptionHandler // EXCEPTION handlers
+	Label             string
+	Declarations      []PLVarDecl
+	Statements        []PLStatement
+	ExceptionHandlers []PLExceptionHandler
 }
 
-func (s *PLBlock) plStmtNode() {}
-
-// PLVarDecl represents a variable declaration in DECLARE section.
+// PLVarDecl declares a variable.
 type PLVarDecl struct {
-	Name    string
-	Type    catalog.DataType
-	NotNull bool
-	Default Expression // optional default/initial value
+	Name     string
+	Type     catalog.DataType
+	Length   int
+	Like     string // the column (table.column) that has its type, for %TYPE
+	Record   bool   // a RECORD, or a row of a table for %ROWTYPE
+	Constant bool
+	NotNull  bool
+	Default  Expression // or nil
 }
 
-// PLExceptionHandler represents an exception handler in PL/pgSQL.
+// PLExceptionHandler is WHEN names THEN statements.
 type PLExceptionHandler struct {
-	Exceptions []string      // exception names (e.g., "OTHERS", "NO_DATA_FOUND")
-	Statements []PLStatement // statements to execute
+	Exceptions []string // names of errors in lower case, or their SQLSTATEs
+	Statements []PLStatement
 }
 
-// PLAssign represents variable assignment: var := expr;
+// PLAssign is variable := value.
 type PLAssign struct {
-	Variable string
+	Variable string // or record.column
 	Value    Expression
 }
 
-func (s *PLAssign) plStmtNode() {}
-
-// PLIf represents an IF/ELSIF/ELSE statement.
+// PLIf is IF, or CASE.
 type PLIf struct {
-	Condition Expression
-	Then      []PLStatement
-	ElsIfs    []PLElsIf // ELSIF branches
-	Else      []PLStatement
+	Branches []PLBranch
+	Else     []PLStatement
+	NoElse   bool // whether it is an error if nothing matches: a CASE without ELSE
 }
 
-func (s *PLIf) plStmtNode() {}
-
-// PLElsIf represents an ELSIF branch.
-type PLElsIf struct {
+// PLBranch has the statements for one condition.
+type PLBranch struct {
 	Condition Expression
 	Then      []PLStatement
 }
 
-// PLWhile represents a WHILE loop.
-type PLWhile struct {
-	Condition Expression
-	Body      []PLStatement
-}
-
-func (s *PLWhile) plStmtNode() {}
-
-// PLLoop represents a simple LOOP (infinite until EXIT).
+// PLLoop is LOOP, WHILE or FOR.
 type PLLoop struct {
-	Body []PLStatement
+	Label string
+	Body  []PLStatement
+
+	While Expression // or nil
+
+	Variable     string     // of a FOR loop
+	Lower, Upper Expression // of FOR i IN lower..upper
+	By           Expression // or nil
+	Reverse      bool
+	Query        Statement // of FOR r IN query
 }
 
-func (s *PLLoop) plStmtNode() {}
-
-// PLFor represents a FOR loop (numeric or query).
-type PLFor struct {
-	Variable   string
-	LowerBound Expression  // for numeric FOR
-	UpperBound Expression  // for numeric FOR
-	Reverse    bool        // FOR i IN REVERSE ...
-	Query      *SelectStmt // for FOR rec IN (SELECT ...) LOOP
-	Body       []PLStatement
-}
-
-func (s *PLFor) plStmtNode() {}
-
-// PLExit represents EXIT [WHEN condition] statement.
+// PLExit is EXIT or CONTINUE.
 type PLExit struct {
-	Label     string     // optional label to exit
-	Condition Expression // optional WHEN condition
+	Continue  bool
+	Label     string     // or nothing, for the innermost loop
+	Condition Expression // or nil
 }
 
-func (s *PLExit) plStmtNode() {}
+// PLReturn is RETURN [value].
+type PLReturn struct{ Value Expression }
 
-// PLContinue represents CONTINUE [WHEN condition] statement.
-type PLContinue struct {
-	Label     string     // optional label to continue
-	Condition Expression // optional WHEN condition
-}
-
-func (s *PLContinue) plStmtNode() {}
-
-// PLReturn represents RETURN [expression] statement.
-type PLReturn struct {
-	Value Expression // nil for procedures (no return value)
-}
-
-func (s *PLReturn) plStmtNode() {}
-
-// PLRaise represents RAISE [level] 'message' [, args...] statement.
+// PLRaise is RAISE [level] 'format' [, args] [USING ERRCODE = code].
 type PLRaise struct {
-	Level   string       // NOTICE, WARNING, EXCEPTION, etc.
-	Message string       // format string
-	Args    []Expression // optional format arguments
+	Level   string // EXCEPTION, NOTICE and so on; nothing raises the handled error again
+	Message string
+	Args    []Expression
+	Code    Expression // or nil
 }
 
-func (s *PLRaise) plStmtNode() {}
-
-// PLPerform represents PERFORM query (execute SELECT without returning).
-type PLPerform struct {
-	Query *SelectStmt
-}
-
-func (s *PLPerform) plStmtNode() {}
-
-// PLSQL represents an embedded SQL statement (SELECT INTO, INSERT, UPDATE, DELETE).
+// PLSQL is an SQL statement, whose result may be put INTO variables.
 type PLSQL struct {
-	Statement Statement // The SQL statement
-	Into      []string  // INTO variables for SELECT
+	Statement Statement
+	Dynamic   Expression   // for EXECUTE, instead of Statement
+	Using     []Expression // the parameters of Dynamic
+	Into      []string
+	Strict    bool // INTO STRICT: there must be exactly one row
 }
 
-func (s *PLSQL) plStmtNode() {}
+func (*PLBlock) plStmtNode()  {}
+func (*PLAssign) plStmtNode() {}
+func (*PLIf) plStmtNode()     {}
+func (*PLLoop) plStmtNode()   {}
+func (*PLExit) plStmtNode()   {}
+func (*PLReturn) plStmtNode() {}
+func (*PLRaise) plStmtNode()  {}
+func (*PLSQL) plStmtNode()    {}
 
-// CreateProcedureStmt represents CREATE PROCEDURE statement.
-type CreateProcedureStmt struct {
+// Routine is the definition of a function or procedure.
+type Routine struct {
 	Name        string
 	Params      []ProcParam
-	Body        *PLBlock
-	BodyText    string // Original body text for storage
-	Language    string // e.g., "plpgsql"
+	Body        *PLBlock // of LANGUAGE plpgsql
+	BodyText    string
+	Language    string // plpgsql or sql
 	IfNotExists bool
+	OrReplace   bool
+	Strict      bool // the result is NULL if an argument is
 }
+
+// CreateProcedureStmt represents CREATE PROCEDURE statement.
+type CreateProcedureStmt struct{ Routine }
 
 func (s *CreateProcedureStmt) statementNode() {}
 
 // CreateFunctionStmt represents CREATE FUNCTION statement.
 type CreateFunctionStmt struct {
-	Name        string
-	Params      []ProcParam
-	ReturnType  catalog.DataType
-	Body        *PLBlock
-	BodyText    string // Original body text for storage
-	Language    string // e.g., "plpgsql"
-	IfNotExists bool
+	Routine
+	ReturnType catalog.DataType
 }
 
 func (s *CreateFunctionStmt) statementNode() {}

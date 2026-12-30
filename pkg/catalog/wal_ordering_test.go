@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -8,14 +10,10 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
 )
 
-// TestInsertFlushesWALBeforeDataPage is a regression test for
-// AUDIT_2026-10.md finding S3: MVCCTableManager.Insert must log its WAL
-// record and durably flush it before the corresponding data page is
-// written, not after. Previously the data page was written (and fsynced)
-// first, so a crash between the two left a durable page with no
-// corresponding WAL record. This is observed here via wal.WAL.FlushedLSN:
-// a write-ahead-correct Insert must leave nothing buffered afterward.
-func TestInsertFlushesWALBeforeDataPage(t *testing.T) {
+// TestLogIsDurableBeforeDataPage is a regression test for AUDIT_2026-10.md
+// finding S3: a change must be in the log on disk before it is in its page on
+// disk, and at the latest when its transaction commits.
+func TestLogIsDurableBeforeDataPage(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	walDir := filepath.Join(dir, "wal")
@@ -45,32 +43,34 @@ func TestInsertFlushesWALBeforeDataPage(t *testing.T) {
 
 	tx, _ := txnLogger.Begin()
 
-	beforeInsert := w.FlushedLSN()
+	check := func(what string) {
+		t.Helper()
+		page, err := os.ReadFile(filepath.Join(dataDir, "tables", tm.catalog.AllTables()[0].StorageName()+".tbl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lsn := wal.LSN(binary.LittleEndian.Uint64(page)); lsn > 0 && lsn >= w.FlushedLSN() {
+			t.Errorf("%s: the page on disk has LSN %d, but the log ends at %d", what, lsn, w.FlushedLSN())
+		}
+	}
 	rid, err := mtm.Insert("t", []Value{NewInt32(1), NewText("a")}, tx)
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	afterInsert := w.FlushedLSN()
-	if afterInsert <= beforeInsert {
-		t.Fatalf("expected Insert to durably flush its WAL record (FlushedLSN %d -> %d), not defer it to commit", beforeInsert, afterInsert)
-	}
-	if afterInsert != w.CurrentLSN() {
-		t.Fatalf("expected nothing left buffered after Insert: FlushedLSN=%d CurrentLSN=%d", afterInsert, w.CurrentLSN())
-	}
-
-	beforeDelete := w.FlushedLSN()
+	check("insert")
 	if err := mtm.MarkDeleted(rid, tx); err != nil {
 		t.Fatalf("MarkDeleted: %v", err)
 	}
-	afterDelete := w.FlushedLSN()
-	if afterDelete <= beforeDelete {
-		t.Fatalf("expected MarkDeleted to durably flush its WAL record (FlushedLSN %d -> %d), not defer it to commit", beforeDelete, afterDelete)
-	}
-	if afterDelete != w.CurrentLSN() {
-		t.Fatalf("expected nothing left buffered after MarkDeleted: FlushedLSN=%d CurrentLSN=%d", afterDelete, w.CurrentLSN())
-	}
+	check("delete")
 
 	if err := txnLogger.Commit(tx.ID); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
+	if w.FlushedLSN() != w.CurrentLSN() {
+		t.Errorf("after the commit the log on disk ends at %d, want %d", w.FlushedLSN(), w.CurrentLSN())
+	}
+	if err := tm.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	check("checkpoint")
 }

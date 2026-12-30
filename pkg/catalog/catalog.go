@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 )
 
@@ -121,20 +123,28 @@ func (t *TableMeta) DecodeRow(data []byte) ([]Value, error) {
 
 // AddColumn appends a column. Existing rows read as its default, or NULL.
 func (t *TableMeta) AddColumn(col Column) {
+	col.Micros = true
 	t.Columns = append(t.Columns, col)
 	if t.Layout != nil {
 		t.Layout = append(t.Layout, LayoutColumn{Column: col})
 	}
 }
 
-// DropColumn removes the column at index i. Its values stay in existing rows
-// and are skipped when they are read.
-func (t *TableMeta) DropColumn(i int) {
+// KeepLayout records how rows are stored now, apart from the columns, so that
+// these can be changed without giving existing rows another meaning. That
+// matters for the default of a column that was added to them.
+func (t *TableMeta) KeepLayout() {
 	if t.Layout == nil {
 		for _, col := range t.Columns {
 			t.Layout = append(t.Layout, LayoutColumn{Column: col})
 		}
 	}
+}
+
+// DropColumn removes the column at index i. Its values stay in existing rows
+// and are skipped when they are read.
+func (t *TableMeta) DropColumn(i int) {
+	t.KeepLayout()
 	live := 0
 	for j := range t.Layout {
 		if t.Layout[j].Dropped {
@@ -169,25 +179,35 @@ func (t *TableMeta) RenameColumn(i int, name string) {
 		rename(t.PartitionSpec.Columns)
 	}
 	for j := range t.Columns {
-		t.Columns[j].CheckExpr = renameIdentifier(t.Columns[j].CheckExpr, old, name)
+		for k := range t.Columns[j].Checks {
+			check := &t.Columns[j].Checks[k]
+			check.Expr = renameIdentifier(check.Expr, old, name)
+		}
 	}
 }
 
 // identifierOrString matches a quoted string, so that its contents are skipped,
-// or an identifier.
-var identifierOrString = regexp.MustCompile(`'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_]*`)
+// or an identifier, which may be quoted too.
+var identifierOrString = regexp.MustCompile(`'(?:[^']|'')*'|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*`)
+
+func isIdentifier(tok, name string) bool {
+	if strings.HasPrefix(tok, `"`) {
+		tok = strings.ReplaceAll(tok[1:len(tok)-1], `""`, `"`)
+	}
+	return strings.EqualFold(tok, name)
+}
 
 // MentionsColumn reports whether an expression, as text, uses a column.
 func MentionsColumn(expr, column string) bool {
 	return slices.ContainsFunc(identifierOrString.FindAllString(expr, -1), func(tok string) bool {
-		return strings.EqualFold(tok, column)
+		return isIdentifier(tok, column)
 	})
 }
 
 func renameIdentifier(expr, old, name string) string {
 	return identifierOrString.ReplaceAllStringFunc(expr, func(tok string) string {
-		if strings.EqualFold(tok, old) {
-			return name
+		if isIdentifier(tok, old) {
+			return token.QuoteName(name)
 		}
 		return tok
 	})
@@ -197,6 +217,9 @@ func renameIdentifier(expr, old, name string) string {
 func (t *TableMeta) clone() *TableMeta {
 	c := *t
 	c.Columns = slices.Clone(t.Columns)
+	for i := range c.Columns {
+		c.Columns[i].Checks = slices.Clone(c.Columns[i].Checks)
+	}
 	c.Layout = slices.Clone(t.Layout)
 	c.ForeignKeys = slices.Clone(t.ForeignKeys)
 	for i, fk := range c.ForeignKeys {
@@ -220,6 +243,7 @@ func (t *TableMeta) finish() {
 		cols := make([]Column, len(t.Layout))
 		for i, col := range t.Layout {
 			cols[i] = col.Column
+			cols[i].NotNull = false // that is checked with Columns
 		}
 		t.physical = NewSchema(cols)
 	}
@@ -233,18 +257,22 @@ type Catalog struct {
 }
 
 type catalogState struct {
-	mu      sync.RWMutex
-	dataDir string
-	tables  map[string]*TableMeta // by qualified name
-	nextID  int
+	mu        sync.RWMutex
+	dataDir   string
+	tables    map[string]*TableMeta // by qualified name
+	views     map[string]*View      // by qualified name
+	sequences map[string]*Sequence  // by qualified name
+	nextID    int
 }
 
 // NewCatalog creates or loads a catalog from dataDir.
 func NewCatalog(dataDir string) (*Catalog, error) {
 	c := &Catalog{catalogState: &catalogState{
-		dataDir: dataDir,
-		tables:  make(map[string]*TableMeta),
-		nextID:  1,
+		dataDir:   dataDir,
+		tables:    make(map[string]*TableMeta),
+		views:     make(map[string]*View),
+		sequences: make(map[string]*Sequence),
+		nextID:    1,
 	}}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
@@ -280,16 +308,31 @@ func (c *catalogState) load() error {
 		return err
 	}
 	var state struct {
-		Tables []*TableMeta `json:"tables"`
-		NextID int          `json:"next_id"`
+		Tables    []*TableMeta `json:"tables"`
+		Views     []*View      `json:"views"`
+		Sequences []*Sequence  `json:"sequences"`
+		NextID    int          `json:"next_id"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
 		return err
 	}
 	c.nextID = state.NextID
 	for _, t := range state.Tables {
+		for i := range t.Columns {
+			if col := &t.Columns[i]; col.CheckExpr != "" {
+				col.Checks = append(col.Checks, Check{Name: t.Name + "_" + col.Name + "_check", Expr: col.CheckExpr})
+				col.CheckExpr = ""
+			}
+		}
 		t.finish()
 		c.tables[t.QualifiedName()] = t
+	}
+	for _, v := range state.Views {
+		c.views[Qualify(v.Database, v.Name)] = v
+	}
+	for _, s := range state.Sequences {
+		s.set(s.Saved, s.Called)
+		c.sequences[Qualify(s.Database, s.Name)] = s
 	}
 	return nil
 }
@@ -298,11 +341,15 @@ func (c *catalogState) load() error {
 // catalog is unchanged. The caller holds the lock.
 func (c *catalogState) replace(tables map[string]*TableMeta) error {
 	state := struct {
-		Tables []*TableMeta `json:"tables"`
-		NextID int          `json:"next_id"`
+		Tables    []*TableMeta `json:"tables"`
+		Views     []*View      `json:"views,omitempty"`
+		Sequences []*Sequence  `json:"sequences,omitempty"`
+		NextID    int          `json:"next_id"`
 	}{
-		Tables: slices.SortedFunc(maps.Values(tables), func(a, b *TableMeta) int { return a.ID - b.ID }),
-		NextID: c.nextID,
+		Tables:    slices.SortedFunc(maps.Values(tables), func(a, b *TableMeta) int { return a.ID - b.ID }),
+		Views:     slices.SortedFunc(maps.Values(c.views), func(a, b *View) int { return strings.Compare(a.Database+"."+a.Name, b.Database+"."+b.Name) }),
+		Sequences: slices.SortedFunc(maps.Values(c.sequences), func(a, b *Sequence) int { return a.ID - b.ID }),
+		NextID:    c.nextID,
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
@@ -323,7 +370,21 @@ func (c *Catalog) find(name string) (*TableMeta, error) {
 	if t, ok := c.tables[name]; ok && t.Database == "" {
 		return t, nil
 	}
-	return nil, fmt.Errorf("table %q does not exist", name)
+	// Names are not case-sensitive, but older versions allowed two tables whose
+	// names differ only in that; those need their exact names.
+	var found *TableMeta
+	for _, t := range c.tables {
+		if (t.Database == c.database || t.Database == "") && strings.EqualFold(t.Name, name) {
+			if found != nil {
+				return nil, sqlstate.Errorf(sqlstate.UndefinedTable, "table name %q is ambiguous: use the exact name", name)
+			}
+			found = t
+		}
+	}
+	if found != nil {
+		return found, nil
+	}
+	return nil, sqlstate.Errorf(sqlstate.UndefinedTable, "table %q does not exist", name)
 }
 
 // CreateTable registers a new table with the given schema.
@@ -336,18 +397,25 @@ func (c *Catalog) CreateTableWithPartition(name string, cols []Column, foreignKe
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if _, err := c.find(name); err == nil {
-		return nil, fmt.Errorf("table %q already exists", name)
+	if err := c.unused(name); err != nil {
+		return nil, err
 	}
 	if storageType == "" {
 		storageType = "row"
+	}
+	for i := range cols { // which may be those of a query
+		cols[i].Elem, cols[i].SystemName, cols[i].Vector = TypeUnknown, false, false
+	}
+	cols = slices.Clone(cols)
+	for i := range cols {
+		cols[i].Micros = true
 	}
 
 	meta := &TableMeta{
 		ID:            c.nextID,
 		Name:          name,
 		Database:      c.database,
-		File:          fmt.Sprintf("%s.%d", name, c.nextID),
+		File:          fmt.Sprintf("%s.%d", storage.FileName(name), c.nextID),
 		StorageType:   storageType,
 		Columns:       cols,
 		ForeignKeys:   foreignKeys,
@@ -424,8 +492,14 @@ func (c *Catalog) AlterTable(name string, change func(*TableMeta) error) (*Table
 	}
 	tables := maps.Clone(c.tables)
 	if meta.Name != old.Name {
-		if _, err := c.find(meta.Name); err == nil {
-			return nil, fmt.Errorf("table %q already exists", meta.Name)
+		if other, err := c.find(meta.Name); err == nil && other != old {
+			return nil, sqlstate.Errorf(sqlstate.DuplicateTable, "table %q already exists", meta.Name)
+		}
+		if c.findView(meta.Name) != nil {
+			return nil, sqlstate.Errorf(sqlstate.DuplicateTable, "view %q already exists", meta.Name)
+		}
+		if c.findSequence(meta.Name) != nil {
+			return nil, sqlstate.Errorf(sqlstate.DuplicateTable, "sequence %q already exists", meta.Name)
 		}
 		if meta.File == "" {
 			meta.File = old.Name // its data stays where it is
@@ -435,13 +509,17 @@ func (c *Catalog) AlterTable(name string, change func(*TableMeta) error) (*Table
 	meta.finish()
 	tables[meta.QualifiedName()] = meta
 
-	// Foreign keys refer to tables and columns by name, so they follow renames.
+	// Sequences refer to their column by name, and foreign keys to tables and
+	// columns, so they follow renames.
+	before := c.sequences
+	c.sequences = followColumns(before, old, meta)
 	for key, t := range tables {
 		if updated := t.followRename(old, meta); updated != nil {
 			tables[key] = updated
 		}
 	}
 	if err := c.replace(tables); err != nil {
+		c.sequences = before
 		return nil, err
 	}
 	return tables[meta.QualifiedName()], nil
@@ -466,7 +544,7 @@ func (t *TableMeta) followRename(old, renamed *TableMeta) *TableMeta {
 	}
 	var updated *TableMeta
 	for i, fk := range t.ForeignKeys {
-		if fk.RefTable != old.Name {
+		if !strings.EqualFold(fk.RefTable, old.Name) {
 			continue
 		}
 		if updated == nil {

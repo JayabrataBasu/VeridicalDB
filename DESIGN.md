@@ -89,6 +89,9 @@ VeridicalDB is a modern, embeddable database engine written in Go. It aims to pr
 3. **Parser:** Builds AST (Abstract Syntax Tree) from tokens
 4. **Planner:** (Optional) Optimizes query, chooses indexes
 5. **Executor:** Executes AST against storage via TableManager
+
+### Known issues
+
 6. **`storage.wal_dir` is ignored** - The WAL is always `<data_dir>/wal.log`.
    The backup and WAL commands use the same location, so they agree with the
    engine, but the setting itself has no effect; a warning says so at startup.
@@ -143,12 +146,18 @@ VeridicalDB is a modern, embeddable database engine written in Go. It aims to pr
 
 ### Limits found in the 2026-12 review
 
-- Views exist only in the session that created them.
-- FLOAT is the only type for decimals. DECIMAL and NUMERIC are refused, because
-  exact decimals are not implemented.
-- SERIALIZABLE and READ ONLY transactions and SAVEPOINT are refused.
-- Several statements sent in one pgwire message each run in their own
-  transaction; PostgreSQL would run them in one.
+- The README lists what SQL and which tools are not supported.
+- Changes of the schema are not part of a transaction: ROLLBACK does not undo them.
+- A change to a logged table stays in memory until the page is needed, 4096 pages have
+  changed, or a checkpoint. The log is always written before the page. Pages carry no
+  checksums, so one that was half written when the power failed is not detected.
+- Values of sequences are not in the log. They are reserved in `catalog.json`, 32 at a
+  time, so a crash skips some. One that belongs to a column is also compared with the
+  column's values after a start, which is what makes it right after point-in-time recovery.
+- Indexes are rebuilt from the tables after an unclean stop.
+- TIMESTAMP columns created by older versions, and those of columnar tables, only hold the
+  years 1678 to 2262.
+- Cancelling a query closes its connection.
 - Point-in-time recovery cannot cross a CREATE/DROP/ALTER TABLE; take a backup
   after changing the schema. Views, users, indexes and procedures come from the
   base backup.

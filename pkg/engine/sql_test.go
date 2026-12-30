@@ -24,8 +24,8 @@ func TestDecimalLiterals(t *testing.T) {
 		`MOD(5.5, 2)`:       "1.5",
 		`1 + 0.5`:           "1.5",
 		`7 / 2`:             "3",
-		`7 / 2.0`:           "3.5",
-		`10 - 2.5 * 2`:      "5",
+		`7 / 2.0`:           "3.5000000000000000",
+		`10 - 2.5 * 2`:      "5.0",
 	} {
 		t.Run(expr, func(t *testing.T) { wantQuery(t, s, `SELECT `+expr, want) })
 	}

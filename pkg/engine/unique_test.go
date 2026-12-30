@@ -12,7 +12,7 @@ func TestUniqueSeesConcurrentInserts(t *testing.T) {
 		mustExec(t, s, `CREATE TABLE u (`+col+`, v TEXT)`)
 		a, b := sessionOn(t, db, "d"), sessionOn(t, db, "d")
 		execAll(t, a, `BEGIN`, `INSERT INTO u VALUES (1, 'a')`)
-		mustExec(t, b, `BEGIN`)
+		execAll(t, b, `SET lock_timeout = '100ms'`, `BEGIN`)
 		if _, err := b.ExecuteSQL(`INSERT INTO u VALUES (1, 'b')`); err == nil {
 			t.Errorf("%s: inserted a key that another transaction is inserting", col)
 		}

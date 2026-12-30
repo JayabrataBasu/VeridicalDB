@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -86,5 +88,57 @@ func TestEnvOverride(t *testing.T) {
 	}
 	if cfg.Logging.Level != "debug" {
 		t.Errorf("env override of log level: got %q", cfg.Logging.Level)
+	}
+}
+
+func TestDataDirIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no permission bits")
+	}
+	dir := filepath.Join(t.TempDir(), "db")
+	if err := InitDataDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("data directory: %v, %v; others must not be able to read it", info.Mode(), err)
+	}
+}
+
+func TestCreateDefaultConfigKeepsExisting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "veridicaldb.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  port: 7000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateDefaultConfig(path, "./data"); !errors.Is(err, os.ErrExist) {
+		t.Errorf("got %v, want ErrExist", err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "server:\n  port: 7000\n" {
+		t.Errorf("the file was changed: %s", data)
+	}
+}
+
+// A path with characters that mean something in YAML, as on Windows.
+func TestCreateDefaultConfigQuotesPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "veridicaldb.yaml")
+	const dir = `C:\new data: #1's`
+	if err := CreateDefaultConfig(path, dir); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.Storage.DataDir != dir {
+		t.Errorf("got %+v, %v", cfg, err)
+	}
+}
+
+func TestLoadFileFindsConfigInCurrentDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if cfg, err := LoadFile(""); err != nil || cfg.Server.Port != 5432 {
+		t.Fatalf("without a file: %+v, %v", cfg, err)
+	}
+	if err := os.WriteFile("veridicaldb.yaml", []byte("server:\n  port: 7000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadFile(""); err != nil || cfg.Server.Port != 7000 {
+		t.Errorf("with a file: %+v, %v", cfg, err)
 	}
 }

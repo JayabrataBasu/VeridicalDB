@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -266,7 +267,7 @@ func TestCanModify(t *testing.T) {
 	// tx3 can't modify (tx2's delete is in progress)
 	tx3 := mgr.Begin()
 	_, err = CanModify(header, tx3.ID, mgr)
-	if err != ErrSerializationFailure {
+	if !errors.Is(err, ErrSerializationFailure) {
 		t.Errorf("expected ErrSerializationFailure, got %v", err)
 	}
 

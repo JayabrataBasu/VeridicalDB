@@ -6,12 +6,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/internal/build"
 	"github.com/JayabrataBasu/VeridicalDB/internal/cli"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/backup"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/config"
@@ -37,16 +41,24 @@ var (
 	cfgFile      string
 	useTUI       bool
 	serveNetwork bool
+	createDB     bool
 )
 
 func main() {
 	rootCmd := &cobra.Command{
-		Use:   "veridicaldb",
-		Short: "VeridicalDB - A modern database engine",
+		Use:     "veridicaldb",
+		Version: build.Full(),
+		Short:   "VeridicalDB - A modern database engine",
 		Long: `VeridicalDB is a full-featured database engine supporting both
 row-based and columnar storage, MVCC transactions, and SQL queries.
 
-Start the interactive shell:
+Create a database in ./data, and veridicaldb.yaml:
+  veridicaldb init
+
+Start the server, for psql and other PostgreSQL clients:
+  veridicaldb --serve
+
+Start the interactive shell, without a server:
   veridicaldb
 
 Start with TUI instead of REPL:
@@ -58,9 +70,11 @@ Start with a specific config file:
 	}
 
 	// Global flags
-	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "config file path")
+	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "config file path (default ./veridicaldb.yaml, if it exists)")
 	rootCmd.Flags().BoolVarP(&useTUI, "tui", "t", false, "use Terminal User Interface instead of REPL")
 	rootCmd.Flags().BoolVarP(&serveNetwork, "serve", "s", false, "start the PostgreSQL wire-protocol network server (with /metrics, /health, /ready, /live, and pprof) instead of the REPL/TUI")
+
+	rootCmd.Flags().BoolVar(&createDB, "init", false, "create the database first if there is none, for containers and services")
 
 	// Version command
 	rootCmd.AddCommand(&cobra.Command{
@@ -264,16 +278,18 @@ func runServer(cmd *cobra.Command, args []string) {
 		"data_dir", cfg.Storage.DataDir,
 		"port", cfg.Server.Port,
 		"interface", func() string {
-			if useTUI {
+			switch {
+			case useTUI:
 				return "TUI"
-			} else {
-				return "REPL"
+			case serveNetwork:
+				return "server"
 			}
+			return "REPL"
 		}(),
 	)
 
 	// Validate data directory exists
-	if err := config.ValidateDataDir(cfg.Storage.DataDir); err != nil {
+	if err := prepareDataDir(cfg.Storage.DataDir, createDB, os.Stdout); err != nil {
 		log.Error("Data directory validation failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		fmt.Fprintf(os.Stderr, "Run 'veridicaldb init' to create a new database\n")
@@ -307,23 +323,83 @@ func initDatabase(cmd *cobra.Command, args []string) {
 		dir = args[0]
 	}
 
-	fmt.Printf("Initializing new VeridicalDB database in: %s\n", dir)
-
-	if err := config.InitDataDir(dir); err != nil {
+	cfgPath := cfgFile
+	if cfgPath == "" {
+		cfgPath = config.DefaultFile
+	}
+	if err := initialize(dir, cfgPath, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+}
 
-	// Create default config file
-	cfgPath := "veridicaldb.yaml"
-	if err := config.CreateDefaultConfig(cfgPath, dir); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Could not create config file: %v\n", err)
-	} else {
-		fmt.Printf("Created config file: %s\n", cfgPath)
+// initialize creates a data directory with an admin user, and a configuration
+// file unless there is one. Doing it again changes nothing.
+func initialize(dir, cfgPath string, out io.Writer) error {
+	say := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format+"\n", args...) }
+	if config.ValidateDataDir(dir) == nil {
+		say("%s is already a database; it was not changed.", dir)
+	} else if err := createDatabase(dir, out); err != nil {
+		return err
 	}
 
-	fmt.Println("Database initialized successfully!")
-	fmt.Printf("Start the database with: veridicaldb --config %s\n", cfgPath)
+	switch err := config.CreateDefaultConfig(cfgPath, dir); {
+	case errors.Is(err, os.ErrExist):
+		cfg, err := config.LoadFile(cfgPath)
+		if err != nil {
+			return err
+		}
+		say("Using the existing configuration file %s", cfgPath)
+		if filepath.Clean(cfg.Storage.DataDir) != filepath.Clean(dir) {
+			say("Note: its storage.data_dir is %s, not %s", cfg.Storage.DataDir, dir)
+		}
+	case err != nil:
+		return err
+	default:
+		say("Created the configuration file %s", cfgPath)
+	}
+	option := ""
+	if cfgPath != config.DefaultFile {
+		option = " --config " + cfgPath
+	}
+	say("Start the server with:  veridicaldb --serve%s", option)
+	say("or a local shell with:  veridicaldb%s", option)
+	return nil
+}
+
+// createDatabase creates a data directory with an admin user.
+func createDatabase(dir string, out io.Writer) error {
+	if err := config.InitDataDir(dir); err != nil {
+		return err
+	}
+	_, password, err := auth.Create(dir)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Created a database in %s\n", dir)
+	if password != "" {
+		_, _ = fmt.Fprintf(out, "Created the user admin with the password: %s\nKeep it: it is not shown again.\n", password)
+	}
+	return nil
+}
+
+// prepareDataDir checks that dir is a data directory. If create is set and dir
+// is missing or empty, it makes it one.
+func prepareDataDir(dir string, create bool, out io.Writer) error {
+	err := config.ValidateDataDir(dir)
+	if err == nil || !create {
+		return err
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return readErr
+	}
+	for _, entry := range entries {
+		if entry.Name() != "lost+found" { // of a new volume
+			return fmt.Errorf("%w, and it is not empty", err)
+		}
+	}
+	return createDatabase(dir, out)
 }
 
 // runBaseBackup creates a base backup of the database.
@@ -889,6 +965,7 @@ func runTUI(cfg *config.Config, log *log.Logger) {
 	defer func() { _ = db.Close() }()
 
 	session := db.NewSession()
+	session.OnNotice = func(severity, message string) { fmt.Printf("%s: %s\n", severity, message) }
 
 	coord, err := cli.SetupShardCoordinator(cfg, session)
 	if err != nil {
@@ -973,6 +1050,7 @@ func runPgServer(cfg *config.Config, log *log.Logger) {
 	defer func() { _ = db.Close() }()
 
 	session := db.NewSession()
+	session.OnNotice = func(severity, message string) { fmt.Printf("%s: %s\n", severity, message) }
 
 	coord, err := cli.SetupShardCoordinator(cfg, session)
 	if err != nil {
@@ -1058,11 +1136,12 @@ func runPgServer(cfg *config.Config, log *log.Logger) {
 		ReadTimeout:    time.Duration(cfg.Server.ReadTimeoutSec) * time.Second,
 		WriteTimeout:   time.Duration(cfg.Server.WriteTimeoutSec) * time.Second,
 
-		Port:          cfg.Server.Port,
-		Logger:        log,
-		NewSession:    db.NewSession,
-		ServerVersion: build.Version,
-		TLSConfig:     tlsCfg,
+		Port:       cfg.Server.Port,
+		Logger:     log,
+		NewSession: db.NewSession,
+		TLSConfig:  tlsCfg,
+
+		TLSRequired: cfg.PgWire.TLS.IsRequired(),
 	})
 	if err := pgServer.Start(cfg.Server.Port); err != nil {
 		log.Error("Failed to start pgwire server", "error", err)

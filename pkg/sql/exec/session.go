@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
@@ -14,7 +15,7 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/observability"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/planner"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/stats"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 )
@@ -51,12 +52,40 @@ type Session struct {
 	// currentUser is the authenticated user for this session
 	currentUser string
 
+	// The values that the session got from sequences, by qualified name, and
+	// the sequence that the last one was from.
+	sequenceValues map[string]int64
+	lastSequence   string
+
 	// currentDatabase is the current database namespace for this session
 	currentDatabase string
+
+	// These describe the current transaction.
+	readOnly      bool // begun READ ONLY
+	readCommitted bool // each statement sees what was committed before it
+	fresh         bool // no statement has been run in it
+	implicit      bool // see BeginImplicit
+
+	interrupted   chan struct{} // see Interrupt
+	interruptOnce sync.Once
+
+	// savepoints are those of the current transaction, oldest first. While there
+	// are any, the transaction's writes are kept so that they can be undone.
+	savepoints []savepoint
+
+	settings map[string]string // set in this session; see Setting
+
+	// BackendID identifies the session to its client, if it has one.
+	BackendID int32
 
 	// depth counts the statements now running: more than one when a trigger or
 	// function runs statements of its own.
 	depth int
+	calls int // of functions and triggers now running
+
+	// OnNotice, if not nil, is called for a message to the user, such as
+	// that of RAISE NOTICE.
+	OnNotice func(severity, message string)
 }
 
 type MetricsProvider interface {
@@ -68,35 +97,25 @@ func NewSession(mtm *catalog.MVCCTableManager) *Session {
 	statsMan := stats.NewStatsManager()
 	executor := NewMVCCExecutor(mtm)
 	executor.SetStatsManager(statsMan)
-	return &Session{
+	s := &Session{
 		mtm:           mtm,
 		executor:      executor,
 		txnMgr:        mtm.TxnManager(),
-		lockMgr:       nil, // No locking by default
-		idxMgr:        nil, // No indexes by default
 		statsMan:      statsMan,
 		queryCache:    NewQueryCache(1000),
 		autocommit:    true,
 		preparedStmts: make(map[string]ast.Statement),
+		interrupted:   make(chan struct{}),
 	}
+	executor.SetSession(s)
+	return s
 }
 
 // NewSessionWithLocks creates a new database session with lock support.
 func NewSessionWithLocks(mtm *catalog.MVCCTableManager, lockMgr *lock.Manager) *Session {
-	statsMan := stats.NewStatsManager()
-	executor := NewMVCCExecutor(mtm)
-	executor.SetStatsManager(statsMan)
-	return &Session{
-		mtm:           mtm,
-		executor:      executor,
-		txnMgr:        mtm.TxnManager(),
-		lockMgr:       lockMgr,
-		idxMgr:        nil, // No indexes by default
-		statsMan:      statsMan,
-		queryCache:    NewQueryCache(1000),
-		autocommit:    true,
-		preparedStmts: make(map[string]ast.Statement),
-	}
+	s := NewSession(mtm)
+	s.lockMgr = lockMgr
+	return s
 }
 
 // SetLockManager sets the lock manager for concurrent access control.
@@ -183,8 +202,6 @@ func (s *Session) SetProcedureCatalog(procCat *catalog.ProcedureCatalog) {
 	s.procCat = procCat
 	// Also set on executor for trigger function execution
 	s.executor.SetProcedureCatalog(procCat)
-	// Give executor a reference to this session for PL interpreter creation
-	s.executor.SetSession(s)
 }
 
 // SetFTSManager sets the full-text search manager.
@@ -219,7 +236,7 @@ func (s *Session) CurrentDatabase() string {
 func (s *Session) SetCurrentDatabase(dbName string) error {
 	if s.dbMgr != nil {
 		if !s.dbMgr.DatabaseExists(dbName) {
-			return fmt.Errorf("database %q does not exist", dbName)
+			return sqlstate.Errorf(sqlstate.UndefinedDatabase, "database %q does not exist", dbName)
 		}
 	}
 	s.useDatabase(dbName)
@@ -298,54 +315,33 @@ func (s *Session) counted(run func() (*Result, error)) (*Result, error) {
 }
 
 func (s *Session) executeSQL(input string) (*Result, error) {
-	var stmt ast.Statement
-	var cachedPlan *planner.ExecutionPlan
-	useQueryCache := s.queryCache != nil && isQueryCacheCandidateSQL(input)
-	if useQueryCache {
-		if cached, found := s.queryCache.Get(input); found && cached.ParsedAST != nil {
-			stmt = cached.ParsedAST
-			if plan, ok := cached.PreparedPlan.(*planner.ExecutionPlan); ok {
-				cachedPlan = plan
-			}
+	cacheable := s.queryCache != nil && isQueryCacheCandidateSQL(input)
+	if cacheable {
+		if cached, ok := s.queryCache.Get(input); ok && cached.ParsedAST != nil {
+			return s.Execute(cached.ParsedAST)
+		}
+	}
+	stmt, err := Parse(input)
+	if err != nil {
+		return nil, err
+	}
+	if query, ok := stmt.(*ast.SelectStmt); ok && cacheable {
+		if plan := s.executor.planSelectExecution(query); plan != nil {
+			_ = s.queryCache.PutWithPlan(input, stmt, plan)
 		} else {
-			parser := parse.NewParser(input)
-			parsed, err := parser.Parse()
-			if err != nil {
-				return nil, fmt.Errorf("syntax error: %w", err)
-			}
-			stmt = parsed
-			if _, ok := stmt.(*ast.SelectStmt); ok {
-				_ = s.queryCache.Put(input, stmt)
-			}
-		}
-	} else {
-		parser := parse.NewParser(input)
-		parsed, err := parser.Parse()
-		if err != nil {
-			return nil, fmt.Errorf("syntax error: %w", err)
-		}
-		stmt = parsed
-	}
-
-	if selectStmt, ok := stmt.(*ast.SelectStmt); ok && s.executor != nil {
-		plan := cachedPlan
-		if plan == nil {
-			plan = s.executor.planSelectExecution(selectStmt)
-			if plan != nil && s.queryCache != nil {
-				_ = s.queryCache.PutWithPlan(input, stmt, plan)
-			}
-		}
-		if plan != nil {
-			if err := s.authorize(stmt); err != nil { // Execute is bypassed
-				return nil, err
-			}
-			return s.runStatement(func(tx *txn.Transaction) (*Result, error) {
-				return s.executor.executeSelectWithPlan(selectStmt, tx, plan)
-			})
+			_ = s.queryCache.Put(input, stmt)
 		}
 	}
-
 	return s.Execute(stmt)
+}
+
+// Parse parses one SQL statement.
+func Parse(input string) (ast.Statement, error) {
+	stmt, err := parse.NewParser(input).Parse()
+	if err != nil {
+		return nil, sqlstate.Wrap(sqlstate.SyntaxError, fmt.Errorf("syntax error: %w", err))
+	}
+	return stmt, nil
 }
 
 func isQueryCacheCandidateSQL(input string) bool {
@@ -375,18 +371,27 @@ func (s *Session) Execute(stmt ast.Statement) (*Result, error) {
 func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 	// Handle transaction control statements specially
 	switch stmt.(type) {
-	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt:
+	case *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt:
 		if s.depth > 0 {
-			return nil, errors.New("cannot begin or end a transaction inside a trigger")
+			return nil, errors.New("cannot begin or end a transaction inside a function")
 		}
 	}
-	switch stmt.(type) {
+	switch stmt := stmt.(type) {
 	case *ast.BeginStmt:
-		return s.handleBegin()
+		return s.handleBegin(stmt)
 	case *ast.CommitStmt:
 		return s.handleCommit()
 	case *ast.RollbackStmt:
 		return s.handleRollback()
+	case *ast.SavepointStmt:
+		return s.handleSavepoint(stmt)
+	case *ast.SetStmt:
+		return s.handleSet(stmt)
+	case *ast.CopyStmt:
+		return nil, sqlstate.Errorf(sqlstate.FeatureNotSupported, `COPY needs a client that is connected to the server, such as psql with \copy`)
+	}
+	if s.isReadOnly() && writes(stmt) {
+		return nil, sqlstate.Errorf("25006", "cannot change anything in a read-only transaction")
 	}
 
 	// Handle prepared statements
@@ -413,12 +418,6 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 			return nil, err
 		}
 		result, err := s.executor.Execute(stmt, s.currentTx)
-		if err == nil && s.currentUser != "" {
-			_, err = s.mtm.TableManager().AlterTable(typedStmt.TableName, func(m *catalog.TableMeta) error {
-				m.Owner = s.currentUser
-				return nil
-			})
-		}
 		if err == nil {
 			s.invalidateQueryCacheForStatement(stmt)
 		}
@@ -468,9 +467,15 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 	case *ast.AlterUserStmt:
 		return s.handleAlterUser(typedStmt)
 	case *ast.GrantStmt:
-		return s.handleGrant(typedStmt)
+		if err := s.changePrivileges(typedStmt.Privileges, s.userCat.Grant); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "GRANT"}, nil
 	case *ast.RevokeStmt:
-		return s.handleRevoke(typedStmt)
+		if err := s.changePrivileges(typedStmt.Privileges, s.userCat.Revoke); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "REVOKE"}, nil
 	// Database management statements
 	case *ast.CreateDatabaseStmt:
 		result, err := s.handleCreateDatabase(typedStmt)
@@ -507,6 +512,12 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 		return s.handleShowFunctions(typedStmt)
 	case *ast.ShowStmt:
 		return s.handleShow(typedStmt)
+	case *ast.CreateExtensionStmt:
+		switch strings.ToLower(typedStmt.Name) {
+		case "uuid-ossp", "pgcrypto", "plpgsql":
+			return &Result{Message: "CREATE EXTENSION"}, nil
+		}
+		return nil, sqlstate.Errorf(sqlstate.FeatureNotSupported, "extension %q is not available", typedStmt.Name)
 	}
 
 	// For DML statements, we need a transaction
@@ -522,7 +533,40 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 
 // runStatement runs fn in the current transaction, or in one of its own that is
 // then committed. If fn fails, none of its changes remain.
-func (s *Session) runStatement(fn func(tx *txn.Transaction) (*Result, error)) (result *Result, err error) {
+//
+// If another transaction is changing the same rows, this waits until it ends and
+// starts the statement again. The transaction then sees the changes, if it is
+// one that sees what is committed before each statement, or has seen nothing yet.
+func (s *Session) runStatement(fn func(tx *txn.Transaction) (*Result, error)) (*Result, error) {
+	deadline := time.Now().Add(s.lockTimeout())
+	for {
+		if s.depth == 0 && s.currentTx != nil && (s.readCommitted || s.fresh) {
+			s.txnMgr.Refresh(s.currentTx)
+		}
+		refresh := s.depth == 0 && (s.currentTx == nil || s.readCommitted || s.fresh)
+		result, err := s.tryStatement(fn)
+		if err == nil {
+			s.fresh = false
+		}
+		if err == nil || s.depth > 0 || sqlstate.Of(err) != sqlstate.SerializationFailure || time.Now().After(deadline) {
+			return result, err
+		}
+		var busy *txn.BusyError
+		if errors.As(err, &busy) {
+			if err := s.txnMgr.Wait(s.CurrentTxID(), busy.With, time.Until(deadline), s.interrupted); err != nil {
+				return nil, err
+			}
+		} else if !refresh {
+			return nil, err
+		}
+	}
+}
+
+// Interrupt makes a statement stop waiting for other transactions, now and in
+// future. It may be called at any time.
+func (s *Session) Interrupt() { s.interruptOnce.Do(func() { close(s.interrupted) }) }
+
+func (s *Session) tryStatement(fn func(tx *txn.Transaction) (*Result, error)) (result *Result, err error) {
 	defer s.enterStatement(false)()
 
 	tx, shouldCommit, err := s.ensureTransaction()
@@ -582,6 +626,8 @@ func (s *Session) enterStatement(changesSchema bool) (leave func()) {
 func changesSchema(stmt ast.Statement) bool {
 	switch stmt.(type) {
 	case *ast.CreateTableStmt, *ast.DropTableStmt, *ast.AlterTableStmt,
+		*ast.CreateViewStmt, *ast.DropViewStmt,
+		*ast.CreateSequenceStmt, *ast.AlterSequenceStmt, *ast.DropSequenceStmt,
 		*ast.CreateIndexStmt, *ast.DropIndexStmt,
 		*ast.CreateFTSIndexStmt, *ast.DropFTSIndexStmt,
 		*ast.CreateTriggerStmt, *ast.DropTriggerStmt,
@@ -633,72 +679,97 @@ func (s *Session) ensureTransaction() (*txn.Transaction, bool, error) {
 }
 
 // handleBegin starts a new explicit transaction.
-func (s *Session) handleBegin() (*Result, error) {
-	if s.currentTx != nil {
-		return nil, fmt.Errorf("transaction already in progress")
+func (s *Session) handleBegin(stmt *ast.BeginStmt) (*Result, error) {
+	if s.currentTx != nil && !s.implicit {
+		return nil, sqlstate.Errorf(sqlstate.ActiveTransaction, "transaction already in progress")
 	}
-
-	s.currentTx = s.txnMgr.Begin()
-	s.autocommit = false
-
+	if s.currentTx == nil {
+		s.begin()
+	}
+	s.implicit = false // from now on it is a real one
+	if stmt.ReadOnly != nil {
+		s.readOnly = *stmt.ReadOnly
+	}
+	if stmt.Isolation != "" {
+		s.readCommitted = isReadCommitted(stmt.Isolation)
+	}
 	return &Result{
 		Message: fmt.Sprintf("BEGIN (txid=%d)", s.currentTx.ID),
 	}, nil
 }
 
-// handleCommit commits the current transaction.
-func (s *Session) handleCommit() (*Result, error) {
+func (s *Session) begin() {
+	s.currentTx = s.txnMgr.Begin()
+	s.autocommit = false
+	s.fresh = true
+	isolation, _ := s.Setting("default_transaction_isolation")
+	readOnly, _ := s.Setting("default_transaction_read_only")
+	s.readCommitted, s.readOnly = isReadCommitted(isolation), isOn(readOnly)
+}
+
+func isReadCommitted(level string) bool { return !strings.EqualFold(level, "repeatable read") }
+
+// BeginImplicit starts a transaction that lasts until EndImplicit, for
+// statements that a client sends together. BEGIN turns it into an explicit one,
+// and COMMIT and ROLLBACK end it. It does nothing in a transaction.
+func (s *Session) BeginImplicit() {
 	if s.currentTx == nil {
-		return nil, fmt.Errorf("no transaction in progress")
+		s.begin()
+		s.implicit = true
 	}
+}
 
-	txid := s.currentTx.ID
+// EndImplicit ends the transaction that BeginImplicit started, if it still runs.
+func (s *Session) EndImplicit(commit bool) error {
+	if s.currentTx == nil || !s.implicit {
+		return nil
+	}
+	if !commit {
+		_, err := s.handleRollback()
+		return err
+	}
+	_, err := s.handleCommit()
+	if err != nil && s.currentTx != nil {
+		_, abortErr := s.handleRollback()
+		err = errors.Join(err, abortErr)
+	}
+	return err
+}
 
-	// Release all locks held by this transaction
+// endTransaction ends the current transaction with finish.
+func (s *Session) endTransaction(name string, finish func(txn.TxID) error) (*Result, error) {
+	if s.currentTx == nil {
+		return nil, sqlstate.Errorf(sqlstate.NoActiveTransaction, "no transaction in progress")
+	}
+	tx := s.currentTx
 	if s.lockMgr != nil {
-		s.lockMgr.ReleaseAll(txid)
+		s.lockMgr.ReleaseAll(tx.ID)
 	}
-
-	if err := s.mtm.CommitTxn(txid); err != nil {
+	err := finish(tx.ID)
+	if err != nil && s.txnMgr.GetState(tx.ID) == txn.TxInProgress {
 		return nil, err
 	}
+	s.currentTx, s.savepoints = nil, nil
+	s.autocommit, s.readOnly, s.implicit = true, false, false
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Message: fmt.Sprintf("%s (txid=%d)", name, tx.ID)}, nil
+}
 
-	s.currentTx = nil
-	s.autocommit = true
-
-	return &Result{
-		Message: fmt.Sprintf("COMMIT (txid=%d)", txid),
-	}, nil
+// handleCommit commits the current transaction.
+func (s *Session) handleCommit() (*Result, error) {
+	return s.endTransaction("COMMIT", s.mtm.CommitTxn)
 }
 
 // handleRollback aborts the current transaction.
 func (s *Session) handleRollback() (*Result, error) {
-	if s.currentTx == nil {
-		return nil, fmt.Errorf("no transaction in progress")
-	}
-
-	txid := s.currentTx.ID
-
-	// Release all locks held by this transaction
-	if s.lockMgr != nil {
-		s.lockMgr.ReleaseAll(txid)
-	}
-
-	if err := s.mtm.AbortTxn(txid); err != nil {
-		return nil, err
-	}
-
-	s.currentTx = nil
-	s.autocommit = true
-
-	return &Result{
-		Message: fmt.Sprintf("ROLLBACK (txid=%d)", txid),
-	}, nil
+	return s.endTransaction("ROLLBACK", s.mtm.AbortTxn)
 }
 
 // InTransaction returns true if there's an active explicit transaction.
 func (s *Session) InTransaction() bool {
-	return s.currentTx != nil
+	return s.currentTx != nil && !s.implicit
 }
 
 // CurrentTxID returns the current transaction ID, or 0 if none.
@@ -732,10 +803,15 @@ func (s *Session) handleCreateIndex(stmt *ast.CreateIndexStmt) (*Result, error) 
 	cat := s.mtm.Catalog()
 	meta, err := cat.GetTable(stmt.TableName)
 	if err != nil {
-		return nil, fmt.Errorf("table '%s' not found", stmt.TableName)
+		return nil, sqlstate.Errorf(sqlstate.UndefinedTable, "table '%s' not found", stmt.TableName)
 	}
-
-	if err := s.executor.createIndex(meta, stmt.IndexName, stmt.Columns, stmt.Unique, s.currentTx); err != nil {
+	if stmt.IfNotExists && s.executor.findIndex(stmt.IndexName) != nil {
+		return &Result{Message: fmt.Sprintf("Index '%s' already exists.", stmt.IndexName)}, nil
+	}
+	if err := checkName("index", stmt.IndexName); err != nil {
+		return nil, err
+	}
+	if err := s.executor.createIndex(meta, stmt.IndexName, stmt.Columns, stmt.Unique, false, s.currentTx); err != nil {
 		return nil, err
 	}
 
@@ -744,25 +820,22 @@ func (s *Session) handleCreateIndex(stmt *ast.CreateIndexStmt) (*Result, error) 
 	}, nil
 }
 
-// findIndex resolves an index name in the current database.
-func (s *Session) findIndex(name string) (*btree.IndexMeta, error) {
-	if idx, err := s.idxMgr.GetIndex(catalog.Qualify(s.mtm.Catalog().Database(), name)); err == nil {
-		return idx, nil
-	}
-	return s.idxMgr.GetIndex(name)
-}
-
 // handleDropIndex removes an index.
 func (s *Session) handleDropIndex(stmt *ast.DropIndexStmt) (*Result, error) {
 	if s.idxMgr == nil {
 		return nil, fmt.Errorf("index manager not configured")
 	}
 
-	idx, err := s.findIndex(stmt.IndexName)
-	if err == nil {
-		err = s.idxMgr.DropIndex(idx.Name)
+	idx := s.executor.findIndex(stmt.IndexName)
+	switch {
+	case idx == nil && stmt.IfExists:
+		return &Result{Message: fmt.Sprintf("Index '%s' does not exist (IF EXISTS specified).", stmt.IndexName)}, nil
+	case idx == nil:
+		return nil, sqlstate.Errorf(sqlstate.UndefinedObject, "drop index: index %q not found", stmt.IndexName)
+	case idx.Constraint:
+		return nil, sqlstate.Errorf("2BP01", "cannot drop index %q: a constraint needs it; use ALTER TABLE ... DROP CONSTRAINT", stmt.IndexName)
 	}
-	if err != nil {
+	if err := s.idxMgr.DropIndex(idx.Name); err != nil {
 		return nil, fmt.Errorf("drop index: %w", err)
 	}
 
@@ -792,7 +865,7 @@ func (s *Session) handlePrepare(stmt *ast.PrepareStmt) (*Result, error) {
 }
 
 func (s *Session) handleDeallocate(stmt *ast.DeallocateStmt) (*Result, error) {
-	if stmt.Name == "ALL" {
+	if stmt.Name == "" { // ALL
 		s.preparedStmts = make(map[string]ast.Statement)
 	} else {
 		delete(s.preparedStmts, stmt.Name)
@@ -803,7 +876,7 @@ func (s *Session) handleDeallocate(stmt *ast.DeallocateStmt) (*Result, error) {
 func (s *Session) handleExecute(stmt *ast.ExecuteStmt) (*Result, error) {
 	prepared, ok := s.preparedStmts[stmt.Name]
 	if !ok {
-		return nil, fmt.Errorf("prepared statement %q does not exist", stmt.Name)
+		return nil, sqlstate.Errorf(sqlstate.InvalidStatementName, "prepared statement %q does not exist", stmt.Name)
 	}
 
 	// Evaluate parameters
@@ -839,10 +912,13 @@ func (s *Session) handleCreateUser(stmt *ast.CreateUserStmt) (*Result, error) {
 			return nil, fmt.Errorf("cannot verify current user: %w", err)
 		}
 		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can create users")
+			return nil, fmt.Errorf("%w: only superusers can create users", auth.ErrAccessDenied)
 		}
 	}
 
+	if s.userCat.UserExists(stmt.Username) {
+		return nil, sqlstate.Errorf("42710", "role %q already exists", stmt.Username)
+	}
 	if err := s.userCat.CreateUser(stmt.Username, stmt.Password, stmt.Superuser); err != nil {
 		return nil, fmt.Errorf("create user: %w", err)
 	}
@@ -863,10 +939,16 @@ func (s *Session) handleDropUser(stmt *ast.DropUserStmt) (*Result, error) {
 			return nil, fmt.Errorf("cannot verify current user: %w", err)
 		}
 		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can drop users")
+			return nil, fmt.Errorf("%w: only superusers can drop users", auth.ErrAccessDenied)
 		}
 	}
 
+	if !s.userCat.UserExists(stmt.Username) {
+		if stmt.IfExists {
+			return &Result{Message: fmt.Sprintf("DROP USER %s", stmt.Username)}, nil
+		}
+		return nil, noSuchUser(stmt.Username)
+	}
 	if err := s.disown(stmt.Username); err != nil {
 		return nil, fmt.Errorf("drop user: %w", err)
 	}
@@ -891,13 +973,16 @@ func (s *Session) handleAlterUser(stmt *ast.AlterUserStmt) (*Result, error) {
 		}
 		// Users can change their own password, but not superuser status
 		if !user.Superuser && s.currentUser != stmt.Username {
-			return nil, fmt.Errorf("permission denied: only superusers can alter other users")
+			return nil, fmt.Errorf("%w: only superusers can alter other users", auth.ErrAccessDenied)
 		}
 		if !user.Superuser && (stmt.SetSuperuser || stmt.UnsetSuperuser) {
-			return nil, fmt.Errorf("permission denied: only superusers can change superuser status")
+			return nil, fmt.Errorf("%w: only superusers can change superuser status", auth.ErrAccessDenied)
 		}
 	}
 
+	if !s.userCat.UserExists(stmt.Username) {
+		return nil, noSuchUser(stmt.Username)
+	}
 	if stmt.NewPassword != "" {
 		if err := s.userCat.AlterPassword(stmt.Username, stmt.NewPassword); err != nil {
 			return nil, fmt.Errorf("alter password: %w", err)
@@ -919,54 +1004,6 @@ func (s *Session) handleAlterUser(stmt *ast.AlterUserStmt) (*Result, error) {
 	return &Result{Message: fmt.Sprintf("ALTER USER %s", stmt.Username)}, nil
 }
 
-// handleGrant handles GRANT statement.
-func (s *Session) handleGrant(stmt *ast.GrantStmt) (*Result, error) {
-	if s.userCat == nil {
-		return nil, fmt.Errorf("user management not enabled (no user catalog)")
-	}
-
-	// Check if current user is superuser
-	if s.currentUser != "" {
-		user, err := s.userCat.GetUser(s.currentUser)
-		if err != nil {
-			return nil, fmt.Errorf("cannot verify current user: %w", err)
-		}
-		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can grant privileges")
-		}
-	}
-
-	if err := s.userCat.Grant(stmt.Username, s.executor.qualify(stmt.TableName), auth.Priv(stmt.Privilege)); err != nil {
-		return nil, fmt.Errorf("grant: %w", err)
-	}
-
-	return &Result{Message: fmt.Sprintf("GRANT %s ON %s TO %s", stmt.Privilege, stmt.TableName, stmt.Username)}, nil
-}
-
-// handleRevoke handles REVOKE statement.
-func (s *Session) handleRevoke(stmt *ast.RevokeStmt) (*Result, error) {
-	if s.userCat == nil {
-		return nil, fmt.Errorf("user management not enabled (no user catalog)")
-	}
-
-	// Check if current user is superuser
-	if s.currentUser != "" {
-		user, err := s.userCat.GetUser(s.currentUser)
-		if err != nil {
-			return nil, fmt.Errorf("cannot verify current user: %w", err)
-		}
-		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can revoke privileges")
-		}
-	}
-
-	if err := s.userCat.Revoke(stmt.Username, s.executor.qualify(stmt.TableName), auth.Priv(stmt.Privilege)); err != nil {
-		return nil, fmt.Errorf("revoke: %w", err)
-	}
-
-	return &Result{Message: fmt.Sprintf("REVOKE %s ON %s FROM %s", stmt.Privilege, stmt.TableName, stmt.Username)}, nil
-}
-
 // handleCreateDatabase handles CREATE DATABASE statement.
 func (s *Session) handleCreateDatabase(stmt *ast.CreateDatabaseStmt) (*Result, error) {
 	if s.dbMgr == nil {
@@ -980,7 +1017,7 @@ func (s *Session) handleCreateDatabase(stmt *ast.CreateDatabaseStmt) (*Result, e
 			return nil, fmt.Errorf("cannot verify current user: %w", err)
 		}
 		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can create databases")
+			return nil, fmt.Errorf("%w: only superusers can create databases", auth.ErrAccessDenied)
 		}
 	}
 
@@ -1015,7 +1052,7 @@ func (s *Session) handleDropDatabase(stmt *ast.DropDatabaseStmt) (*Result, error
 			return nil, fmt.Errorf("cannot verify current user: %w", err)
 		}
 		if !user.Superuser {
-			return nil, fmt.Errorf("permission denied: only superusers can drop databases")
+			return nil, fmt.Errorf("%w: only superusers can drop databases", auth.ErrAccessDenied)
 		}
 	}
 
@@ -1032,6 +1069,12 @@ func (s *Session) handleDropDatabase(stmt *ast.DropDatabaseStmt) (*Result, error
 			if err := s.executor.dropTable(meta); err != nil {
 				return nil, fmt.Errorf("drop database: %w", err)
 			}
+		}
+		if err := s.mtm.Catalog().DropSequences(func(q *catalog.Sequence) bool { return q.Database == stmt.Name }); err != nil {
+			return nil, fmt.Errorf("drop database: %w", err)
+		}
+		if err := s.mtm.Catalog().DropViews(stmt.Name); err != nil {
+			return nil, fmt.Errorf("drop database: %w", err)
 		}
 		if s.procCat != nil {
 			if err := s.procCat.DropDatabase(stmt.Name); err != nil {
@@ -1080,17 +1123,34 @@ func (s *Session) handleCreateTrigger(stmt *ast.CreateTriggerStmt) (*Result, err
 		return nil, fmt.Errorf("trigger %q already exists on table %q", stmt.Name, stmt.TableName)
 	}
 
+	if s.procCat == nil || !s.procCat.FunctionExists(stmt.FunctionName) {
+		return nil, sqlstate.Errorf(sqlstate.UndefinedFunction, "function %q does not exist", stmt.FunctionName)
+	}
+	when := ""
+	if stmt.When != nil {
+		if !stmt.ForEachRow {
+			return nil, sqlstate.Errorf(sqlstate.FeatureNotSupported, "WHEN needs FOR EACH ROW")
+		}
+		if when, err = storable(stmt.When); err != nil {
+			return nil, err
+		}
+	}
+
 	// Convert AST timing/event to catalog timing/event
 	trigger := &catalog.TriggerMeta{
 		Name:         stmt.Name,
 		TableName:    meta.QualifiedName(),
 		Timing:       catalog.TriggerTiming(stmt.Timing),
 		Event:        catalog.TriggerEvent(stmt.Event),
+		When:         when,
 		ForEachRow:   stmt.ForEachRow,
 		FunctionName: stmt.FunctionName,
 		Enabled:      true,
 	}
 
+	for _, event := range stmt.Events {
+		trigger.Events = append(trigger.Events, catalog.TriggerEvent(event))
+	}
 	if err := s.triggerCat.CreateTrigger(trigger); err != nil {
 		return nil, fmt.Errorf("create trigger: %w", err)
 	}
@@ -1120,167 +1180,114 @@ func (s *Session) handleDropTrigger(stmt *ast.DropTriggerStmt) (*Result, error) 
 	return &Result{Message: fmt.Sprintf("DROP TRIGGER %s", stmt.Name)}, nil
 }
 
-// handleCreateProcedure handles CREATE PROCEDURE statement.
+// routine returns what the catalog stores about a function or procedure.
+func routine(r *ast.Routine) (*catalog.ProcedureMeta, error) {
+	meta := &catalog.ProcedureMeta{Name: r.Name, Language: r.Language, Body: r.BodyText, Strict: r.Strict}
+	for _, p := range r.Params {
+		param := catalog.ProcParamMeta{Name: p.Name, Type: p.Type, Mode: catalog.ParamMode(p.Mode)}
+		if p.Default != nil {
+			var err error
+			param.HasDefault = true
+			if param.DefaultExpr, err = storable(p.Default); err != nil {
+				return nil, fmt.Errorf("default of parameter %s: %w", p.Name, err)
+			}
+		}
+		meta.Params = append(meta.Params, param)
+	}
+	return meta, nil
+}
+
 func (s *Session) handleCreateProcedure(stmt *ast.CreateProcedureStmt) (*Result, error) {
 	if s.procCat == nil {
 		return nil, fmt.Errorf("stored procedure support not enabled")
 	}
-
-	// Check if procedure already exists
-	if s.procCat.ProcedureExists(stmt.Name) {
+	if s.procCat.ProcedureExists(stmt.Name) && !stmt.OrReplace {
 		if stmt.IfNotExists {
 			return &Result{Message: fmt.Sprintf("procedure %q already exists (ignored)", stmt.Name)}, nil
 		}
-		return nil, fmt.Errorf("procedure %q already exists", stmt.Name)
+		return nil, sqlstate.Errorf("42723", "procedure %q already exists", stmt.Name)
 	}
-
-	// Convert AST params to catalog params
-	params := make([]catalog.ProcParamMeta, len(stmt.Params))
-	for i, p := range stmt.Params {
-		params[i] = catalog.ProcParamMeta{
-			Name: p.Name,
-			Type: p.Type,
-			Mode: catalog.ParamMode(p.Mode),
-		}
+	meta, err := routine(&stmt.Routine)
+	if err != nil {
+		return nil, err
 	}
-
-	meta := &catalog.ProcedureMeta{
-		Name:     stmt.Name,
-		Type:     catalog.ProcTypeProcedure,
-		Params:   params,
-		Language: stmt.Language,
-		Body:     stmt.BodyText,
-	}
-
-	if err := s.procCat.CreateProcedure(meta); err != nil {
+	if err := s.procCat.CreateOrReplaceProcedure(meta); err != nil {
 		return nil, fmt.Errorf("create procedure: %w", err)
 	}
-
 	return &Result{Message: fmt.Sprintf("CREATE PROCEDURE %s", stmt.Name)}, nil
 }
 
-// handleDropProcedure handles DROP PROCEDURE statement.
 func (s *Session) handleDropProcedure(stmt *ast.DropProcedureStmt) (*Result, error) {
 	if s.procCat == nil {
 		return nil, fmt.Errorf("stored procedure support not enabled")
 	}
-
 	if err := s.procCat.DropProcedure(stmt.Name, stmt.IfExists); err != nil {
 		return nil, fmt.Errorf("drop procedure: %w", err)
 	}
-
 	return &Result{Message: fmt.Sprintf("DROP PROCEDURE %s", stmt.Name)}, nil
 }
 
-// handleCreateFunction handles CREATE FUNCTION statement.
 func (s *Session) handleCreateFunction(stmt *ast.CreateFunctionStmt) (*Result, error) {
 	if s.procCat == nil {
 		return nil, fmt.Errorf("stored function support not enabled")
 	}
-
-	// Check if function already exists
-	if s.procCat.FunctionExists(stmt.Name) {
+	if _, ok := sqlFunctions[strings.ToUpper(stmt.Name)]; ok || isAggregateName(stmt.Name) {
+		return nil, sqlstate.Errorf("42723", "there is a built-in function %q", stmt.Name)
+	}
+	if s.procCat.FunctionExists(stmt.Name) && !stmt.OrReplace {
 		if stmt.IfNotExists {
 			return &Result{Message: fmt.Sprintf("function %q already exists (ignored)", stmt.Name)}, nil
 		}
-		return nil, fmt.Errorf("function %q already exists", stmt.Name)
+		return nil, sqlstate.Errorf("42723", "function %q already exists", stmt.Name)
 	}
-
-	// Convert AST params to catalog params
-	params := make([]catalog.ProcParamMeta, len(stmt.Params))
-	for i, p := range stmt.Params {
-		params[i] = catalog.ProcParamMeta{
-			Name: p.Name,
-			Type: p.Type,
-			Mode: catalog.ParamMode(p.Mode),
-		}
+	meta, err := routine(&stmt.Routine)
+	if err != nil {
+		return nil, err
 	}
-
-	meta := &catalog.ProcedureMeta{
-		Name:       stmt.Name,
-		Type:       catalog.ProcTypeFunction,
-		Params:     params,
-		ReturnType: stmt.ReturnType,
-		Language:   stmt.Language,
-		Body:       stmt.BodyText,
-	}
-
-	if err := s.procCat.CreateFunction(meta); err != nil {
+	meta.ReturnType = stmt.ReturnType
+	if err := s.procCat.CreateOrReplaceFunction(meta); err != nil {
 		return nil, fmt.Errorf("create function: %w", err)
 	}
-
 	return &Result{Message: fmt.Sprintf("CREATE FUNCTION %s", stmt.Name)}, nil
 }
 
-// handleDropFunction handles DROP FUNCTION statement.
 func (s *Session) handleDropFunction(stmt *ast.DropFunctionStmt) (*Result, error) {
 	if s.procCat == nil {
 		return nil, fmt.Errorf("stored function support not enabled")
 	}
-
+	if s.triggerCat != nil {
+		for _, t := range s.triggerCat.ListAllTriggers() {
+			db, table := catalog.SplitQualified(t.TableName)
+			if strings.EqualFold(t.FunctionName, stmt.Name) && (db == "" || db == s.mtm.Catalog().Database()) {
+				return nil, sqlstate.Errorf("2BP01", "cannot drop function %q: trigger %q of table %q uses it", stmt.Name, t.Name, table)
+			}
+		}
+	}
 	if err := s.procCat.DropFunction(stmt.Name, stmt.IfExists); err != nil {
 		return nil, fmt.Errorf("drop function: %w", err)
 	}
-
 	return &Result{Message: fmt.Sprintf("DROP FUNCTION %s", stmt.Name)}, nil
 }
 
-// handleCall handles CALL procedure_name(args...) statement.
+// handleCall runs CALL as one statement: if it fails, nothing is changed.
 func (s *Session) handleCall(stmt *ast.CallStmt) (*Result, error) {
 	if s.procCat == nil {
 		return nil, fmt.Errorf("stored procedure support not enabled")
 	}
-
-	// Look up procedure
-	procMeta, ok := s.procCat.GetProcedure(stmt.Name)
+	meta, ok := s.procCat.GetProcedure(stmt.Name)
 	if !ok {
-		return nil, fmt.Errorf("procedure %q not found", stmt.Name)
+		return nil, sqlstate.Errorf(sqlstate.UndefinedFunction, "procedure %q does not exist", stmt.Name)
 	}
-
-	// Validate argument count
-	if len(stmt.Args) != len(procMeta.Params) {
-		return nil, fmt.Errorf("procedure %q expects %d arguments, got %d",
-			stmt.Name, len(procMeta.Params), len(stmt.Args))
-	}
-
-	// Create interpreter
-	pl := NewPLInterpreter(s)
-
-	// Evaluate and bind arguments
-	for i, arg := range stmt.Args {
-		param := procMeta.Params[i]
-
-		// Evaluate the argument expression
-		val, err := pl.evalExpression(arg)
-		if err != nil {
-			return nil, fmt.Errorf("error evaluating argument %d: %v", i+1, err)
-		}
-
-		// Bind based on mode
-		switch param.Mode {
-		case catalog.ParamModeIn:
-			pl.SetParameter(param.Name, val)
-		case catalog.ParamModeOut, catalog.ParamModeInOut:
-			// For OUT/INOUT, we need a variable to store the output
-			outVal := val
-			pl.SetOutParameter(param.Name, &outVal)
-			if param.Mode == catalog.ParamModeInOut {
-				pl.SetParameter(param.Name, val)
+	return s.runStatement(func(tx *txn.Transaction) (*Result, error) {
+		args := make([]catalog.Value, len(stmt.Args))
+		for i, arg := range stmt.Args {
+			var err error
+			if args[i], err = s.executor.evalExpr(arg, nil, nil, tx); err != nil {
+				return nil, fmt.Errorf("argument %d: %w", i+1, err)
 			}
 		}
-	}
-
-	// Parse and execute the procedure body
-	body, err := parse.NewParser(procMeta.Body).ParsePLBlock()
-	if err != nil {
-		return nil, fmt.Errorf("error parsing procedure body: %v", err)
-	}
-
-	if err := pl.ExecuteBlock(body); err != nil {
-		return nil, fmt.Errorf("procedure execution error: %v", err)
-	}
-
-	return &Result{Message: fmt.Sprintf("CALL %s", stmt.Name)}, nil
+		return s.executor.callProcedure(meta, args)
+	})
 }
 
 // handleShowProcedures handles SHOW PROCEDURES statement.
@@ -1345,6 +1352,8 @@ func (s *Session) handleShowFunctions(_ *ast.ShowFunctionsStmt) (*Result, error)
 // handleShow handles SHOW statement (DATABASES, TABLES, etc.)
 func (s *Session) handleShow(stmt *ast.ShowStmt) (*Result, error) {
 	switch strings.ToUpper(stmt.ShowType) {
+	case "SETTING":
+		return s.showSetting(stmt.TableName)
 	case "DATABASES":
 		// Return actual database list from DatabaseManager
 		if s.dbMgr == nil {

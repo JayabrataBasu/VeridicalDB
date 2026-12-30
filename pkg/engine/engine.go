@@ -139,7 +139,7 @@ func Open(cfg Config) (*DB, error) {
 	db.txnMgr.SetObserver(db.stats.RecordTransaction)
 
 	// Two processes writing the same files would destroy them.
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("engine.Open: %w", err)
 	}
 	var err error
@@ -178,42 +178,32 @@ func Open(cfg Config) (*DB, error) {
 	db.mtm = catalog.NewMVCCTableManager(tm, db.txnMgr, db.txnLogger)
 	db.mtm.SetScanObserver(func(rows int64) { db.stats.RecordRowOp("scan", rows) })
 
-	// Optional capabilities. A failure here is not fatal — the corresponding
-	// SQL features are simply unavailable — but it is logged.
-	if idxMgr, err := btree.NewIndexManager(cfg.DataDir, cfg.PageSize); err == nil {
-		db.idxMgr = idxMgr
-	} else {
-		lg.Warn("engine: index manager unavailable", "error", err)
+	// All of these are needed. Without its users the server would let everyone
+	// in; without its indexes it would write rows that they do not lead to.
+	fail := func(what string, err error) (*DB, error) {
+		return nil, errors.Join(fmt.Errorf("engine.Open: %s: %w", what, err), db.Close())
 	}
-	if uc, err := auth.NewUserCatalog(cfg.DataDir); err == nil {
-		db.userCat = uc
-	} else {
-		lg.Warn("engine: user catalog unavailable", "error", err)
+	if db.idxMgr, err = btree.NewIndexManager(cfg.DataDir, cfg.PageSize); err != nil {
+		return fail("indexes", err)
 	}
-	if dm, err := catalog.NewDatabaseManager(cfg.DataDir); err == nil {
-		db.dbMgr = dm
-	} else {
-		lg.Warn("engine: database manager unavailable", "error", err)
+	db.idxMgr.SetVerified(false) // until rebuildIndexes is done
+	if db.userCat, err = auth.NewUserCatalog(cfg.DataDir); err != nil {
+		return fail("users", err)
 	}
-	if tc, err := catalog.NewTriggerCatalog(cfg.DataDir); err == nil {
-		db.triggerCat = tc
-	} else {
-		lg.Warn("engine: trigger catalog unavailable", "error", err)
+	if db.dbMgr, err = catalog.NewDatabaseManager(cfg.DataDir); err != nil {
+		return fail("databases", err)
 	}
-	if pc, err := catalog.NewProcedureCatalog(cfg.DataDir); err == nil {
-		db.procCat = pc
-	} else {
-		lg.Warn("engine: procedure catalog unavailable", "error", err)
+	if db.triggerCat, err = catalog.NewTriggerCatalog(cfg.DataDir); err != nil {
+		return fail("triggers", err)
 	}
-	if fm, err := fts.NewManager(cfg.DataDir); err == nil {
-		db.ftsMgr = fm
-	} else {
-		lg.Warn("engine: full-text search unavailable", "error", err)
+	if db.procCat, err = catalog.NewProcedureCatalog(cfg.DataDir); err != nil {
+		return fail("functions", err)
 	}
-	if db.idxMgr != nil {
-		if err := db.rebuildIndexes(); err != nil {
-			return nil, errors.Join(fmt.Errorf("engine.Open: indexes: %w", err), db.Close())
-		}
+	if db.ftsMgr, err = fts.NewManager(cfg.DataDir); err != nil {
+		return fail("full-text indexes", err)
+	}
+	if err := db.rebuildIndexes(); err != nil {
+		return fail("indexes", err)
 	}
 	if cfg.EnableLocking {
 		db.lockMgr = lock.NewManager()
@@ -243,15 +233,26 @@ func Open(cfg Config) (*DB, error) {
 }
 
 // rebuildIndexes recreates the indexes unless the last Close completed. Index
-// pages are not logged, so otherwise they may not match their tables.
+// pages are not logged, so otherwise they may not match their tables. It also
+// creates those of constraints that older versions did without.
 func (db *DB) rebuildIndexes() error {
 	clean, err := db.idxMgr.TakeClean()
-	if err != nil || clean {
+	if err != nil {
 		return err
 	}
-	return exec.RebuildIndexes(db.mtm, db.idxMgr, func(index string, err error) {
-		db.log.Warn("engine: dropped an index that could not be rebuilt", "index", index, "error", err)
+	if !clean {
+		err = exec.RebuildIndexes(db.mtm, db.idxMgr, func(index string, err error) {
+			db.log.Warn("engine: dropped an index that could not be rebuilt", "index", index, "error", err)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	db.idxMgr.SetVerified(true)
+	exec.EnsureKeyIndexes(db.mtm, db.idxMgr, func(table string, err error) {
+		db.log.Warn("engine: a key of a table has no index, so using it will be slow", "table", table, "error", err)
 	})
+	return nil
 }
 
 // Vacuum removes dead row versions from tables, or from every table of every
@@ -267,8 +268,8 @@ func (db *DB) Vacuum(ctx context.Context, tables []*catalog.TableMeta, full bool
 // Stats returns the activity of all sessions since Open.
 func (db *DB) Stats() *observability.Statistics { return db.stats }
 
-// NewSession returns a session with every available capability wired in. Every
-// entry point must obtain sessions this way.
+// NewSession returns a session in the database "default" with every available
+// capability wired in. Every entry point must obtain sessions this way.
 func (db *DB) NewSession() *exec.Session {
 	s := exec.NewSession(db.mtm)
 	s.SetStatistics(db.stats)
@@ -293,6 +294,10 @@ func (db *DB) NewSession() *exec.Session {
 	if db.ftsMgr != nil {
 		s.SetFTSManager(db.ftsMgr)
 	}
+	// It always exists. Outside of any database, tables would belong to all.
+	if err := s.SetCurrentDatabase("default"); err != nil {
+		db.log.Warn("engine: session without a database", "error", err)
+	}
 	return s
 }
 
@@ -307,10 +312,18 @@ func (db *DB) Close() error {
 		db.checkpointer.StopBackground()
 	}
 	var errs []error
+	// If the tables cannot be brought up to date, the next start does so from the
+	// log. The indexes may then be ahead of them, so they must be rebuilt.
+	err := db.Checkpoint()
+	if err != nil && db.idxMgr != nil {
+		db.idxMgr.SetVerified(false)
+	}
+	errs = append(errs, err)
+	errs = append(errs, db.tm.Catalog().SaveSequences())
 	if db.idxMgr != nil {
 		errs = append(errs, db.idxMgr.Close())
 	}
-	errs = append(errs, db.Checkpoint(), db.tm.Close())
+	errs = append(errs, db.tm.Close())
 	if db.wal != nil {
 		errs = append(errs, db.wal.Close())
 	}

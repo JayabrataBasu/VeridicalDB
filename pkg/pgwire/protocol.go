@@ -3,6 +3,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ const (
 	ProtocolVersionNumber = 196608 // 3.0 = 3 << 16
 	SSLRequestCode        = 80877103
 	CancelRequestCode     = 80877102
+	GSSENCRequestCode     = 80877104
 )
 
 // Frontend message types (client -> server)
@@ -55,6 +57,7 @@ const (
 	MsgPortalSuspended    byte = 's'
 	MsgReadyForQuery      byte = 'Z'
 	MsgRowDescription     byte = 'T'
+	MsgNegotiateProtocol  byte = 'v'
 )
 
 // Authentication types
@@ -115,18 +118,37 @@ const (
 	OIDTimestamp = 1114
 	OIDDate      = 1082
 	OIDNumeric   = 1700
+
+	OIDName        = 19
+	OIDBytea       = 17
+	OIDOid         = 26
+	OIDJSON        = 114
+	OIDBpchar      = 1042
+	OIDTimestamptz = 1184
+	OIDUUID        = 2950
+	OIDJSONB       = 3802
+
+	oidUnknownType = 705 // of literals; OIDUnknown means it is not given
 )
 
 // MessageReader reads PostgreSQL protocol messages from a connection.
 type MessageReader struct {
 	r io.Reader
 
+	limit int // on the size of a message
+
 	onStart func() // if set, called once a message has begun to arrive
 }
 
+// Limits on the size of a message: before a client has logged in, and after.
+const (
+	loginMessageLimit = 1 << 20
+	messageLimit      = 1 << 28
+)
+
 // NewMessageReader creates a new message reader.
 func NewMessageReader(r io.Reader) *MessageReader {
-	return &MessageReader{r: r}
+	return &MessageReader{r: r, limit: loginMessageLimit}
 }
 
 // ReadStartup reads the startup message (no type byte, just length + payload).
@@ -175,19 +197,21 @@ func (mr *MessageReader) ReadMessage() (byte, []byte, error) {
 	}
 
 	// Read payload (length includes the 4 length bytes but not the type byte)
-	payloadLen := length - 4
-	if payloadLen > 1<<20 { // 1MB limit
+	payloadLen := int(length) - 4
+	if payloadLen > mr.limit {
 		return 0, nil, fmt.Errorf("message too large: %d bytes", payloadLen)
 	}
 
-	payload := make([]byte, payloadLen)
-	if payloadLen > 0 {
-		if _, err := io.ReadFull(mr.r, payload); err != nil {
-			return 0, nil, err
+	// Memory is only taken as the message arrives, not as announced.
+	var payload bytes.Buffer
+	payload.Grow(min(payloadLen, 64<<10))
+	if n, err := io.CopyN(&payload, mr.r, int64(payloadLen)); err != nil {
+		if err == io.EOF && n < int64(payloadLen) {
+			err = io.ErrUnexpectedEOF
 		}
+		return 0, nil, err
 	}
-
-	return msgType, payload, nil
+	return msgType, payload.Bytes(), nil
 }
 
 // MessageWriter writes PostgreSQL protocol messages to a connection.

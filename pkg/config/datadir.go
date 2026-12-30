@@ -1,9 +1,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode"
 )
 
 // markerFile marks a directory as an initialized VeridicalDB data directory.
@@ -28,13 +31,14 @@ func ValidateDataDir(dir string) error {
 	return nil
 }
 
-// InitDataDir creates and initializes a new data directory.
+// InitDataDir creates and initializes a new data directory, which only the
+// current user can read.
 func InitDataDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory: %w", err)
 	}
 	for _, sub := range []string{"wal", "tables", "indexes", "temp"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
 			return fmt.Errorf("failed to create %s directory: %w", sub, err)
 		}
 	}
@@ -45,7 +49,7 @@ func InitDataDir(dir string) error {
 }
 
 // CreateDefaultConfig writes a commented default configuration file for a data
-// directory at dataDir.
+// directory at dataDir. It does not replace a file, but returns ErrExist.
 func CreateDefaultConfig(path, dataDir string) error {
 	content := fmt.Sprintf(`# VeridicalDB configuration file.
 
@@ -92,6 +96,21 @@ sharding:
   nodes:
     # - host: 127.0.0.1
     #   port: 15432
-`, dataDir)
-	return os.WriteFile(path, []byte(content), 0o644)
+`, yamlString(dataDir))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(content)
+	return errors.Join(err, f.Close())
+}
+
+// yamlString returns s as a YAML value, in quotes unless it is a plain path.
+func yamlString(s string) string {
+	if s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return r != '/' && r != '.' && r != '_' && r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

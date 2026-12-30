@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 )
 
 // Row encoding format:
@@ -72,15 +74,22 @@ func EncodeRow(schema *Schema, values []Value) ([]byte, error) {
 			} else {
 				buf = append(buf, 0)
 			}
-		case TypeTimestamp:
+		case TypeTimestamp, TypeTimestampTZ:
 			b := make([]byte, 8)
-			binary.LittleEndian.PutUint64(b, uint64(v.Timestamp.UnixNano()))
+			n := v.Timestamp.UnixMicro()
+			if col.Type == TypeTimestamp && !col.Micros {
+				if !InNanos(v.Timestamp) {
+					return nil, sqlstate.Errorf("22008", "column %q cannot store the year %d: it was created by an older version", col.Name, v.Timestamp.Year())
+				}
+				n = v.Timestamp.UnixNano()
+			}
+			binary.LittleEndian.PutUint64(b, uint64(n))
 			buf = append(buf, b...)
 		case TypeFloat64:
 			buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(v.Float64))
 		case TypeDate:
 			buf = binary.LittleEndian.AppendUint64(buf, uint64(v.Date.Unix()))
-		case TypeText:
+		case TypeText, TypeDecimal, TypeUUID, TypeBytes:
 			lenB := make([]byte, 4)
 			binary.LittleEndian.PutUint32(lenB, uint32(len(v.Text)))
 			buf = append(buf, lenB...)
@@ -176,11 +185,22 @@ func decodeColumns(schema *Schema, n int, data []byte, datesLost bool) ([]Value,
 		case TypeBool:
 			values[i] = NewBool(field[0] != 0)
 		case TypeTimestamp:
-			values[i] = NewTimestamp(time.Unix(0, int64(binary.LittleEndian.Uint64(field))).UTC())
+			n := int64(binary.LittleEndian.Uint64(field))
+			t := time.UnixMicro(n)
+			if !col.Micros {
+				t = time.Unix(0, n) // not rounded, as indexes hold it like this
+			}
+			values[i] = Value{Type: TypeTimestamp, Timestamp: t.UTC()}
+		case TypeTimestampTZ:
+			values[i] = NewTimestampTZ(time.UnixMicro(int64(binary.LittleEndian.Uint64(field))))
 		case TypeDate:
 			values[i] = NewDate(time.Unix(int64(binary.LittleEndian.Uint64(field)), 0).UTC())
 		case TypeText:
 			values[i] = NewText(string(field))
+		case TypeDecimal:
+			values[i] = storedDecimal(string(field))
+		case TypeUUID, TypeBytes:
+			values[i] = Value{Type: col.Type, Text: string(field)}
 		case TypeJSON:
 			values[i] = NewJSON(string(field))
 		default:

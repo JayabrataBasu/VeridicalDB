@@ -6,6 +6,7 @@ import (
 	"errors"
 	"hash/crc32"
 	"sync"
+	"time"
 )
 
 // TxID is a unique transaction identifier.
@@ -60,6 +61,9 @@ type Transaction struct {
 	// Only the goroutine running the transaction uses these.
 	Writes     []Write
 	Statements int
+
+	done  chan struct{} // closed at the end
+	locks []RowID       // rows locked, guarded by the Manager's mu
 
 	// mu protects State changes
 	mu sync.RWMutex
@@ -168,6 +172,58 @@ type Manager struct {
 
 	// oldestActive is the oldest transaction ID that might still be active.
 	oldestActive TxID
+
+	// waits holds which transaction another one is waiting for; see Wait.
+	waits map[TxID]TxID
+
+	// rowLocks holds which transaction has locked a row without changing it.
+	rowLocks map[RowID]TxID
+}
+
+// RowID says where a row version is stored.
+type RowID struct {
+	Table string
+	Page  uint32
+	Slot  uint16
+}
+
+// LockRow locks a row until tx ends, or returns a BusyError if another
+// transaction holds the lock.
+func (m *Manager) LockRow(tx *Transaction, row RowID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	holder, ok := m.rowLocks[row]
+	if ok && holder != tx.ID {
+		return &BusyError{With: holder}
+	}
+	if !ok {
+		m.rowLocks[row] = tx.ID
+		tx.locks = append(tx.locks, row)
+	}
+	return nil
+}
+
+// CheckTableLocks returns a BusyError if a transaction other than self has
+// locked a row of a table.
+func (m *Manager) CheckTableLocks(self TxID, table string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for row, holder := range m.rowLocks {
+		if row.Table == table && holder != self {
+			return &BusyError{With: holder}
+		}
+	}
+	return nil
+}
+
+// CheckLock returns a BusyError if a transaction other than self has locked a row.
+func (m *Manager) CheckLock(self TxID, row RowID) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if holder, ok := m.rowLocks[row]; ok && holder != self {
+		return &BusyError{With: holder}
+	}
+	return nil
 }
 
 // NewManager creates a new transaction manager.
@@ -175,6 +231,8 @@ func NewManager() *Manager {
 	return &Manager{
 		nextTxID: 2, // 0=invalid, 1=frozen
 		active:   make(map[TxID]*Transaction),
+		waits:    make(map[TxID]TxID),
+		rowLocks: make(map[RowID]TxID),
 	}
 }
 
@@ -271,18 +329,11 @@ func (m *Manager) Begin() *Transaction {
 	// running, and see its changes once it commits.
 	txid := m.nextTxID
 	m.nextTxID++
-
-	inProgress := make([]TxID, 0, len(m.active))
-	xmin := txid
-	for id := range m.active {
-		inProgress = append(inProgress, id)
-		xmin = min(xmin, id)
-	}
-
 	tx := &Transaction{
 		ID:       txid,
 		State:    TxInProgress,
-		Snapshot: NewSnapshot(xmin, txid+1, inProgress),
+		Snapshot: m.snapshot(txid),
+		done:     make(chan struct{}),
 	}
 	m.active[txid] = tx
 	if m.oldestActive == InvalidTxID {
@@ -292,6 +343,64 @@ func (m *Manager) Begin() *Transaction {
 		m.observe("start")
 	}
 	return tx
+}
+
+// snapshot returns what a transaction sees that reads now. The caller holds the
+// lock.
+func (m *Manager) snapshot(self TxID) *Snapshot {
+	inProgress := make([]TxID, 0, len(m.active))
+	xmin := self
+	for id := range m.active {
+		if id != self {
+			inProgress = append(inProgress, id)
+			xmin = min(xmin, id)
+		}
+	}
+	return NewSnapshot(xmin, m.nextTxID, inProgress)
+}
+
+// Refresh makes a transaction see what has been committed until now.
+func (m *Manager) Refresh(tx *Transaction) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tx.Snapshot = m.snapshot(tx.ID)
+}
+
+// Wait waits until a transaction ends. self is the transaction that waits, or
+// InvalidTxID if nothing can wait for it. Closing stop ends the wait as well.
+func (m *Manager) Wait(self, other TxID, timeout time.Duration, stop <-chan struct{}) error {
+	m.mu.Lock()
+	tx, ok := m.active[other]
+	if !ok {
+		m.mu.Unlock()
+		return nil
+	}
+	if self != InvalidTxID {
+		for id := other; id != InvalidTxID; id = m.waits[id] {
+			if id == self {
+				m.mu.Unlock()
+				return ErrDeadlock
+			}
+		}
+		m.waits[self] = other
+		defer func() {
+			m.mu.Lock()
+			delete(m.waits, self)
+			m.mu.Unlock()
+		}()
+	}
+	m.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-tx.done:
+		return nil
+	case <-timer.C:
+		return ErrLockTimeout
+	case <-stop:
+		return ErrLockTimeout
+	}
 }
 
 // Commit commits a transaction.
@@ -324,6 +433,10 @@ func (m *Manager) finish(txid TxID, state TxState) error {
 		m.setCommitted(txid)
 	}
 	delete(m.active, txid)
+	for _, row := range tx.locks {
+		delete(m.rowLocks, row)
+	}
+	close(tx.done)
 	if m.oldestActive == txid {
 		m.oldestActive = InvalidTxID
 		for id := range m.active {

@@ -56,7 +56,7 @@ func TestMinusWithoutSpaces(t *testing.T) {
 		`SELECT n FROM q WHERE n=-2`:           {"-2"},
 		`SELECT n FROM q WHERE n IN (-2,-3)`:   {"-2"},
 		`SELECT n*-1 AS m FROM q ORDER BY m`:   {"-5", "2"},
-		`SELECT 2.5-1.5`:                       {"1"},
+		`SELECT 2.5-1.5`:                       {"1.0"},
 		`SELECT (5)-1`:                         {"4"},
 		`SELECT -n AS m FROM q ORDER BY m`:     {"-5", "2"},
 	} {
@@ -73,7 +73,7 @@ func TestTransactionStatementsOfClients(t *testing.T) {
 	}
 	execAll(t, s, `BEGIN`, `COMMIT WORK`, `BEGIN`, `COMMIT TRANSACTION`, `BEGIN`, `ROLLBACK WORK`)
 	// What cannot be provided is refused, not ignored.
-	for _, q := range []string{`BEGIN ISOLATION LEVEL SERIALIZABLE`, `BEGIN READ ONLY`, `ROLLBACK TO SAVEPOINT x`} {
+	for _, q := range []string{`BEGIN ISOLATION LEVEL SERIALIZABLE`, `ROLLBACK TO SAVEPOINT x`} {
 		if _, err := s.ExecuteSQL(q); err == nil {
 			t.Errorf("%s: accepted", q)
 		}

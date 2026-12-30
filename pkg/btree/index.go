@@ -3,6 +3,7 @@
 package btree
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -46,16 +47,21 @@ type IndexMeta struct {
 	Unique    bool      `json:"unique"`     // Whether index enforces uniqueness
 	Type      IndexType `json:"type"`       // Index type (btree, hash, etc.)
 	RootPage  uint32    `json:"root_page"`  // Root page in the index file
+
+	// Constraint marks the index of a PRIMARY KEY or UNIQUE constraint, which
+	// exists as long as the constraint does.
+	Constraint bool `json:"constraint,omitempty"`
 }
 
 // IndexManager manages all indexes for a database.
 type IndexManager struct {
-	dataDir  string
-	indexes  map[string]*IndexMeta     // name -> metadata
-	btrees   map[string]*BTree         // name -> btree instance
-	pagers   map[string]*storage.Pager // name -> pager
-	mu       sync.RWMutex
-	pageSize int
+	unverified bool // see SetVerified
+	dataDir    string
+	indexes    map[string]*IndexMeta     // name -> metadata
+	btrees     map[string]*BTree         // name -> btree instance
+	pagers     map[string]*storage.Pager // name -> pager
+	mu         sync.RWMutex
+	pageSize   int
 }
 
 // NewIndexManager creates a new index manager.
@@ -85,9 +91,18 @@ func (im *IndexManager) metaFilePath() string {
 	return filepath.Join(im.dataDir, "indexes.json")
 }
 
+// Size returns how many bytes an index takes on disk.
+func (im *IndexManager) Size(name string) int64 {
+	info, err := os.Stat(im.indexFilePath(name))
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
 // indexFilePath returns the path to a specific index file.
 func (im *IndexManager) indexFilePath(name string) string {
-	return filepath.Join(im.dataDir, fmt.Sprintf("idx_%s.db", name))
+	return filepath.Join(im.dataDir, fmt.Sprintf("idx_%s.db", storage.FileName(name)))
 }
 
 // loadIndexes loads index metadata from disk.
@@ -395,7 +410,7 @@ func (im *IndexManager) AddEntry(indexName string, key []byte, rid storage.RID) 
 	if err != nil {
 		return err
 	}
-	if err := bt.Insert(entryKey(key, rid), rid); !errors.Is(err, ErrDuplicateKey) {
+	if err := bt.Insert(im.entryKey(key, rid), rid); !errors.Is(err, ErrDuplicateKey) {
 		return err
 	}
 	return nil
@@ -407,7 +422,7 @@ func (im *IndexManager) RemoveEntry(indexName string, key []byte, rid storage.RI
 	if err != nil {
 		return err
 	}
-	if err := bt.Delete(entryKey(key, rid)); !errors.Is(err, ErrKeyNotFound) {
+	if err := bt.Delete(im.entryKey(key, rid)); !errors.Is(err, ErrKeyNotFound) {
 		return err
 	}
 	return nil
@@ -441,7 +456,8 @@ func (im *IndexManager) SearchAll(indexName string, key []byte) ([]storage.RID, 
 	if len(key) == 0 {
 		return nil, ErrEmptyKey
 	}
-	rids, err := im.SearchRange(indexName, key, key)
+	from, to := im.entryKey(key, storage.RID{}), im.entryKey(key, storage.RID{Page: math.MaxUint32, Slot: math.MaxUint16})
+	rids, err := im.search(indexName, from, to)
 	if err == nil && len(rids) == 0 {
 		return nil, ErrKeyNotFound
 	}
@@ -449,8 +465,28 @@ func (im *IndexManager) SearchAll(indexName string, key []byte) ([]storage.RID, 
 }
 
 // SearchRange returns the RIDs for keys from startKey to endKey, inclusive, in
-// key order. A nil key leaves that end open.
+// key order. A nil key leaves that end open. If the end of the range is a very
+// long key, entries near it may be outside.
 func (im *IndexManager) SearchRange(indexName string, startKey, endKey []byte) ([]storage.RID, error) {
+	var from, to []byte
+	if startKey != nil {
+		if from = escapeKey(startKey); len(from) > im.maxPrefix() {
+			from = from[:im.maxPrefix()]
+		} else {
+			from = im.entryKey(startKey, storage.RID{})
+		}
+	}
+	if endKey != nil {
+		if to = escapeKey(endKey); len(to) > im.maxPrefix() {
+			to = append(to[:im.maxPrefix()], 0xFF, 0xFF, 0xFF)
+		} else {
+			to = im.entryKey(endKey, storage.RID{Page: math.MaxUint32, Slot: math.MaxUint16})
+		}
+	}
+	return im.search(indexName, from, to)
+}
+
+func (im *IndexManager) search(indexName string, from, to []byte) ([]storage.RID, error) {
 	meta, err := im.GetIndex(indexName)
 	if err != nil {
 		return nil, err
@@ -459,13 +495,7 @@ func (im *IndexManager) SearchRange(indexName string, startKey, endKey []byte) (
 	if err != nil {
 		return nil, err
 	}
-	if startKey != nil {
-		startKey = entryKey(startKey, storage.RID{})
-	}
-	if endKey != nil {
-		endKey = entryKey(endKey, storage.RID{Page: math.MaxUint32, Slot: math.MaxUint16})
-	}
-	rids, err := bt.SearchRange(startKey, endKey)
+	rids, err := bt.SearchRange(from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +509,23 @@ func (im *IndexManager) SearchRange(indexName string, startKey, endKey []byte) (
 // entryKey returns the tree key of an entry: the index key, then the RID. The
 // index key is encoded so that entries sort by it first, whatever bytes it
 // contains: a zero byte becomes 00 FF, and 00 00 marks the end.
-func entryKey(key []byte, rid storage.RID) []byte {
+//
+// A key too long for the tree is cut, and a hash of all of it added. Such keys
+// can still be told apart, but do not sort exactly.
+func (im *IndexManager) entryKey(key []byte, rid storage.RID) []byte {
+	out := escapeKey(key)
+	if len(out)+8 > im.pageSize/4 {
+		out = fmt.Appendf(out[:im.maxPrefix()], "%x", sha256.Sum256(key))
+	}
+	out = append(out, 0, 0)
+	out = binary.BigEndian.AppendUint32(out, rid.Page)
+	return binary.BigEndian.AppendUint16(out, rid.Slot)
+}
+
+// maxPrefix is how much of a long key is kept.
+func (im *IndexManager) maxPrefix() int { return im.pageSize/4 - 8 - 2*sha256.Size }
+
+func escapeKey(key []byte) []byte {
 	out := make([]byte, 0, len(key)+8)
 	for _, b := range key {
 		out = append(out, b)
@@ -487,9 +533,7 @@ func entryKey(key []byte, rid storage.RID) []byte {
 			out = append(out, 0xFF)
 		}
 	}
-	out = append(out, 0, 0)
-	out = binary.BigEndian.AppendUint32(out, rid.Page)
-	return binary.BigEndian.AppendUint16(out, rid.Slot)
+	return out
 }
 
 // Close writes everything to disk and closes all open indexes.
@@ -520,7 +564,18 @@ func (im *IndexManager) Close() error {
 	if err := errors.Join(errs...); err != nil {
 		return err // without the marker, the next open rebuilds
 	}
+	if im.unverified {
+		return nil
+	}
 	return storage.WriteFileAtomic(filepath.Join(im.dataDir, CleanMarkerFile), nil, 0o644)
+}
+
+// SetVerified tells whether the indexes are known to match their tables. If
+// not, Close does not mark them as clean.
+func (im *IndexManager) SetVerified(ok bool) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	im.unverified = !ok
 }
 
 // === Key Encoding Helpers ===

@@ -1,5 +1,9 @@
 # VeridicalDB Python Driver
 
+> **Use a standard PostgreSQL driver instead**, such as psycopg or asyncpg. VeridicalDB is tested
+> with those, see the [README](../../Readme.md#connect-from-your-language). This driver was
+> written for early versions of the server, and is not tested with the current one.
+
 A Python client library for [VeridicalDB](https://github.com/JayabrataBasu/VeridicalDB) that implements the PostgreSQL wire protocol.
 
 ## Features

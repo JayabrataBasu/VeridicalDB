@@ -56,6 +56,53 @@ Data loss and wrong results
 - After a failed write to the log nothing more is written, so that the log is not
   damaged further. Restart to recover.
 
+### Added: use with PostgreSQL drivers, ORMs and tools
+
+- psycopg, psycopg2, asyncpg, pg8000, node-postgres, pgx, lib/pq and JDBC work, and with
+  them SQLAlchemy, Alembic, Django, pandas, Sequelize, TypeORM, Knex and GORM. psql's `\d`
+  commands too. `scripts/client_test` tests this.
+- The wire protocol reports the types of results and parameters, the state of the
+  transaction and SQLSTATE codes, supports binary values, and runs the statements of one
+  message in one transaction.
+- `COPY ... FROM STDIN` and `TO STDOUT` as text, CSV and binary.
+- What `pg_dump` writes for a PostgreSQL database can be loaded.
+- NUMERIC (exact), SMALLINT, UUID, BYTEA, JSONB and TIMESTAMPTZ columns.
+- Sequences: CREATE, ALTER and DROP SEQUENCE, nextval, currval, lastval and setval.
+- READ COMMITTED, now the default; REPEATABLE READ, READ ONLY transactions, savepoints,
+  `FOR UPDATE` with NOWAIT and SKIP LOCKED, and `lock_timeout`.
+- RETURNING, WITH in front of changes, multi-column and named constraints, ON UPDATE,
+  ALTER COLUMN TYPE, JOIN USING, NATURAL JOIN, and joins in parentheses.
+- PL/pgSQL: functions, procedures and triggers that read and change tables, row- and
+  statement-level triggers.
+- Views are stored.
+- GRANT and REVOKE take several privileges, tables and users, and ALL TABLES IN SCHEMA; the
+  owner of a table may grant too. `CREATE ROLE app LOGIN PASSWORD '...'` works.
+- `pgwire.tls.required` refuses clients without TLS.
+- `veridicaldb --serve --init` creates the database if there is none; a systemd unit; a
+  Docker image that does not run as root; packages for six platforms.
+
+### Fixed: use with PostgreSQL drivers, ORMs and tools
+
+- **REVOKE did not take away a privilege that was granted in another way**: REVOKE ALL left
+  a granted SELECT, and REVOKE SELECT did nothing after GRANT ALL. Check who can read what
+  after upgrading. Privileges, tables and users that do not exist were accepted.
+- **If `users.json` was damaged, the server started without authentication.** It does not
+  start now, nor with damaged indexes, triggers or functions.
+- **`client_auth: require` could be avoided by connecting without TLS.**
+- Log records that were written while a checkpoint truncated the log could be lost.
+- Timestamps outside the years 1678 to 2262 were stored as other ones.
+- A veridicaldb.yaml in the current directory was ignored without `--config`.
+
+### Changed: check these when upgrading
+
+- Changed pages are written at checkpoints instead of at once, and commits of several
+  connections share one sync of the log: both are much faster. What was committed is on
+  disk as before.
+- A session starts in the database `default`; before, a new shell had none.
+- A new data directory is only accessible to its owner.
+- The default isolation level is READ COMMITTED; it was REPEATABLE READ.
+- `init` never overwrites a configuration file.
+
 ### Added (2026-12 review)
 
 - FLOAT columns (also REAL and DOUBLE PRECISION), and indexes on FLOAT, DATE and
@@ -80,8 +127,7 @@ Data loss and wrong results
 - DROP COLUMN is refused where another object depends on the column.
 - AVG returns decimals. `SELECT a, COUNT(*) FROM t` without GROUP BY is an error.
   Timestamps are shown in UTC. A row that cannot be decoded is an error.
-- SERIALIZABLE, READ ONLY, SAVEPOINT, DECIMAL and NUMERIC are refused instead of
-  being ignored or approximated.
+- SERIALIZABLE is refused instead of being ignored.
 - A `--config` file that does not exist is an error.
 - The buffer pool uses the configured size, 128 MB by default.
 

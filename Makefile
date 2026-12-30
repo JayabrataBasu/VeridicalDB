@@ -1,8 +1,8 @@
-.PHONY: all release-local docker build build-cli
+# VeridicalDB Makefile: "make help" lists the targets.
 
 BIN=veridicaldb
-BINARY_NAME?=$(BIN)
-VERSION?=v2.0.0
+# The version of the last tag, with the number of commits since.
+VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 # Version metadata injected into internal/build at link time.
 BUILD_PKG=github.com/JayabrataBasu/VeridicalDB/internal/build
@@ -10,34 +10,22 @@ GIT_COMMIT=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE=$(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS=-ldflags "-X $(BUILD_PKG).Version=$(VERSION) -X $(BUILD_PKG).Commit=$(GIT_COMMIT) -X $(BUILD_PKG).Date=$(BUILD_DATE)"
 
+.PHONY: all build release-local docker test test-coverage test-clients clean install run serve init fmt lint help deps dev dev-setup version \
+	smoke-test stress-test stress-test-quick stress-test-full \
+	phase3-benchmark phase3-benchmark-quick phase3-regression-gate phase3-regression-gate-quick
+
 all: build
 
-# Build the CLI binary (default)
 build:
 	go build $(LDFLAGS) -o build/$(BIN) ./cmd/veridicaldb
 
-# Build the CLI binary (explicit)
-build-cli:
-	go build $(LDFLAGS) -o build/$(BIN) ./cmd/veridicaldb
-
-# Note: the former separate `./cmd/server` network-server binary was retired
-# and converged into ./cmd/veridicaldb. Run the pgwire server with:
-#   veridicaldb --serve
-
+# Packages for every platform, in build/release
 release-local:
-	@echo "Running local release script (cross-compile)..."
 	./scripts/release.sh $(VERSION)
 
 docker:
-	@echo "Building Docker image"
-	docker build -t veridicaldb:$(VERSION) .
-
-# VeridicalDB Makefile
-# Build, test, and manage the database
-
-.PHONY: test clean install run init fmt lint help smoke-test stress-test phase3-benchmark phase3-benchmark-quick phase3-regression-gate phase3-regression-gate-quick
-
-# (Version/build metadata variables are defined near the top of this file.)
+	docker build -t veridicaldb:$(VERSION) \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(GIT_COMMIT) --build-arg DATE=$(BUILD_DATE) .
 
 # Where instruments may install binaries (for go install)
 GOBIN := $(shell go env GOBIN)
@@ -63,6 +51,10 @@ test-coverage:
 smoke-test: build
 	@echo "Running smoke tests..."
 	./scripts/smoke_test.sh
+
+# Run PostgreSQL drivers and ORMs against a server (see the script for what it needs)
+test-clients: build
+	./scripts/client_test/run.sh $(BUILD_DIR)/$(BIN)
 
 # Run stress tests
 stress-test: build
@@ -121,27 +113,30 @@ phase3-regression-gate-quick: build
 		$(if $(CV_MARGIN),--cv-margin-percent "$(CV_MARGIN)")
 
 
-# Clean build artifacts
+# Clean build artifacts. Not ./data: that is a database.
 clean:
 	@echo "Cleaning..."
 	rm -rf $(BUILD_DIR)
 	rm -f coverage.out coverage.html
-	rm -rf ./data
 
 # Install to GOPATH/bin
 install: build
 	@echo "Installing..."
-	cp $(BUILD_DIR)/$(BINARY_NAME) $(GOPATH)/bin/
+	cp $(BUILD_DIR)/$(BIN) $(GOPATH)/bin/
 
 # Initialize a new database
 init: build
 	@echo "Initializing database..."
-	$(BUILD_DIR)/$(BINARY_NAME) init ./data
+	$(BUILD_DIR)/$(BIN) init ./data
 
 # Run the database
 run: build
 	@echo "Starting VeridicalDB..."
-	$(BUILD_DIR)/$(BINARY_NAME)
+	$(BUILD_DIR)/$(BIN)
+
+# Run the server
+serve: build
+	$(BUILD_DIR)/$(BIN) --serve
 
 # Format code
 fmt:
@@ -187,7 +182,7 @@ dev-setup: deps
 pre-commit: fmt
 	@echo "Running pre-commit checks..."
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		golangci-lint run ./... --deadline=3m || exit 1; \
+		golangci-lint run ./... --timeout 3m || exit 1; \
 	else \
 		echo "golangci-lint not installed; run 'make dev-setup'"; exit 1; \
 	fi
@@ -219,13 +214,17 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  build         Build the binary"
-	@echo "  build-all     Build for all platforms (Linux, macOS, Windows)"
+	@echo "  release-local Build packages for all platforms in build/release"
+	@echo "  docker        Build the Docker image"
 	@echo "  test          Run tests"
 	@echo "  test-coverage Run tests with coverage report"
-	@echo "  clean         Remove build artifacts"
+	@echo "  test-clients  Run PostgreSQL drivers and ORMs against a server"
+	@echo "  smoke-test    Run the smoke test"
+	@echo "  clean         Remove build artifacts (never ./data)"
 	@echo "  install       Install to GOPATH/bin"
 	@echo "  init          Initialize a new database in ./data"
-	@echo "  run           Build and run the database"
+	@echo "  run           Build and start the interactive shell"
+	@echo "  serve         Build and start the server"
 	@echo "  fmt           Format code"
 	@echo "  lint          Run linter"
 	@echo "  deps          Download dependencies"

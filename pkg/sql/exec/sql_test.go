@@ -3059,7 +3059,7 @@ func TestCheckConstraintExecution(t *testing.T) {
 		_, err := session.ExecuteSQL("INSERT INTO employees VALUES (2, 15, 30000);")
 		if err == nil {
 			t.Error("expected error for age < 18, but insert succeeded")
-		} else if !strings.Contains(err.Error(), "CHECK constraint violated") {
+		} else if !strings.Contains(err.Error(), "violates check constraint") {
 			t.Errorf("expected CHECK constraint violation error, got: %v", err)
 		}
 	})
@@ -3069,7 +3069,7 @@ func TestCheckConstraintExecution(t *testing.T) {
 		_, err := session.ExecuteSQL("INSERT INTO employees VALUES (3, 30, 0);")
 		if err == nil {
 			t.Error("expected error for salary <= 0, but insert succeeded")
-		} else if !strings.Contains(err.Error(), "CHECK constraint violated") {
+		} else if !strings.Contains(err.Error(), "violates check constraint") {
 			t.Errorf("expected CHECK constraint violation error, got: %v", err)
 		}
 	})
@@ -3089,7 +3089,7 @@ func TestCheckConstraintExecution(t *testing.T) {
 		_, err = session.ExecuteSQL("UPDATE employees SET age = 10 WHERE id = 1;")
 		if err == nil {
 			t.Error("expected error for updating age to < 18, but update succeeded")
-		} else if !strings.Contains(err.Error(), "CHECK constraint violated") {
+		} else if !strings.Contains(err.Error(), "violates check constraint") {
 			t.Errorf("expected CHECK constraint violation error, got: %v", err)
 		}
 	})
@@ -3210,7 +3210,7 @@ func TestDateFunctionExecution(t *testing.T) {
 		}
 
 		year := result.Rows[0][0].Int32
-		currentYear := int32(time.Now().Year())
+		currentYear := int32(time.Now().UTC().Year())
 		if year != currentYear {
 			t.Errorf("expected year %d, got %d", currentYear, year)
 		}
@@ -3228,7 +3228,7 @@ func TestDateFunctionExecution(t *testing.T) {
 		}
 
 		month := result.Rows[0][0].Int32
-		currentMonth := int32(time.Now().Month())
+		currentMonth := int32(time.Now().UTC().Month())
 		if month != currentMonth {
 			t.Errorf("expected month %d, got %d", currentMonth, month)
 		}
@@ -3246,7 +3246,7 @@ func TestDateFunctionExecution(t *testing.T) {
 		}
 
 		day := result.Rows[0][0].Int32
-		currentDay := int32(time.Now().Day())
+		currentDay := int32(time.Now().UTC().Day())
 		if day != currentDay {
 			t.Errorf("expected day %d, got %d", currentDay, day)
 		}

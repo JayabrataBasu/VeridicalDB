@@ -216,7 +216,7 @@ func formatValue(val catalog.Value) string {
 			return "true"
 		}
 		return "false"
-	case catalog.TypeTimestamp:
+	case catalog.TypeTimestamp, catalog.TypeTimestampTZ:
 		return val.Timestamp.String()
 	default:
 		return fmt.Sprintf("%v", val)

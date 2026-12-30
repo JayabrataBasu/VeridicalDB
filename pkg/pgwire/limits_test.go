@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"crypto/tls"
 	"io"
 	"net"
 	"strings"
@@ -44,8 +45,13 @@ func dialServer(t *testing.T, s *Server) net.Conn {
 
 func login(t *testing.T, s *Server) net.Conn {
 	t.Helper()
+	return loginAs(t, s, "admin", featureMatrixAdminPassword)
+}
+
+func loginAs(t *testing.T, s *Server, user, password string) net.Conn {
+	t.Helper()
 	conn := dialServer(t, s)
-	if _, err := startupAuthAndDrainReady(conn, "admin", featureMatrixAdminPassword); err != nil {
+	if _, err := startupAuthAndDrainReady(conn, user, password); err != nil {
 		t.Fatal(err)
 	}
 	return conn
@@ -215,5 +221,28 @@ func TestSeveralStatementsInOneQuery(t *testing.T) {
 	}
 	if n := count(msgs, MsgDataRow); n != 1 {
 		t.Error("ran a statement after one that failed")
+	}
+}
+
+// A client without TLS is refused before it can send its password.
+func TestTLSRequired(t *testing.T) {
+	s, _ := startLimitServer(t, func(cfg *ServerConfig) {
+		cfg.TLSConfig = &tls.Config{}
+		cfg.TLSRequired = true
+	})
+	conn := dialServer(t, s)
+	buf := NewBuffer()
+	buf.WriteInt32(ProtocolVersionNumber)
+	buf.WriteString("user")
+	buf.WriteString("admin")
+	buf.WriteBytes([]byte{0})
+	size := NewBuffer()
+	size.WriteInt32(int32(len(buf.Bytes()) + 4))
+	if _, err := conn.Write(append(size.Bytes(), buf.Bytes()...)); err != nil {
+		t.Fatal(err)
+	}
+	got := wantClosed(t, conn)
+	if len(got) == 0 || got[0] != MsgErrorResponse || !strings.Contains(string(got), "C28000\x00") || !strings.Contains(string(got), "TLS") {
+		t.Errorf("a client without TLS got %q", got)
 	}
 }

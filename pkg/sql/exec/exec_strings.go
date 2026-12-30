@@ -9,160 +9,160 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 )
 
-// exprToString converts an Expression AST node to a SQL string representation.
-// This is used to serialize CHECK constraints for storage.
+// literalSQL returns a value as SQL.
+func literalSQL(v catalog.Value) string {
+	if v.IsNull {
+		return "NULL"
+	}
+	quoted := "'" + strings.ReplaceAll(v.String(), "'", "''") + "'"
+	switch v.Type {
+	case catalog.TypeInt32, catalog.TypeInt64:
+		return v.String()
+	case catalog.TypeBool:
+		return strings.ToUpper(v.String())
+	case catalog.TypeFloat64:
+		text := v.String()
+		if !strings.ContainsAny(text, ".e") {
+			text += ".0" // or it would read back as an integer
+		}
+		return text
+	case catalog.TypeDecimal:
+		if strings.Contains(v.Text, ".") {
+			return v.Text
+		}
+		return fmt.Sprintf("CAST(%s AS %s)", quoted, v.Type)
+	case catalog.TypeUUID, catalog.TypeBytes, catalog.TypeDate, catalog.TypeTimestamp, catalog.TypeTimestampTZ, catalog.TypeJSON:
+		return fmt.Sprintf("CAST(%s AS %s)", quoted, v.Type)
+	}
+	return quoted
+}
+
+func columnSQL(name string) string {
+	table, column, ok := strings.Cut(name, ".")
+	if !ok {
+		return token.QuoteName(name)
+	}
+	return token.QuoteName(table) + "." + token.QuoteName(column)
+}
+
+func listSQL(list []ast.Expression) string {
+	parts := make([]string, len(list))
+	for i, x := range list {
+		parts[i] = exprToString(x)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// exprToString converts an expression to SQL. It is used to store CHECK
+// constraints and defaults. Parts that cannot be stored become a "?", which does
+// not parse; see storable.
 func exprToString(expr ast.Expression) string {
-	if expr == nil {
+	not := func(b bool) string {
+		if b {
+			return "NOT "
+		}
 		return ""
 	}
-
 	switch e := expr.(type) {
+	case nil:
+		return ""
 	case *ast.LiteralExpr:
-		switch e.Value.Type {
-		case catalog.TypeText:
-			return "'" + strings.ReplaceAll(e.Value.Text, "'", "''") + "'"
-		case catalog.TypeInt32:
-			return fmt.Sprintf("%d", e.Value.Int32)
-		case catalog.TypeInt64:
-			return fmt.Sprintf("%d", e.Value.Int64)
-		case catalog.TypeFloat64:
-			text := e.Value.String()
-			if !strings.ContainsAny(text, ".e") {
-				text += ".0" // or it would read back as an integer
-			}
-			return text
-		case catalog.TypeBool:
-			if e.Value.Bool {
-				return "TRUE"
-			}
-			return "FALSE"
-		default:
-			if e.Value.IsNull {
-				return "NULL"
-			}
-			return fmt.Sprintf("%v", e.Value)
-		}
+		return literalSQL(e.Value)
 
 	case *ast.ColumnRef:
-		return e.Name
+		return columnSQL(e.Name)
 
 	case *ast.BinaryExpr:
-		left := exprToString(e.Left)
-		right := exprToString(e.Right)
-		op := tokenToOperator(e.Op)
-		return fmt.Sprintf("(%s %s %s)", left, op, right)
+		return fmt.Sprintf("(%s %s %s)", exprToString(e.Left), tokenToOperator(e.Op), exprToString(e.Right))
 
 	case *ast.UnaryExpr:
-		operand := exprToString(e.Expr)
 		if e.Op == token.TOKEN_NOT {
-			return fmt.Sprintf("NOT (%s)", operand)
+			return fmt.Sprintf("NOT (%s)", exprToString(e.Expr))
 		}
-		return fmt.Sprintf("-%s", operand)
+		return fmt.Sprintf("-(%s)", exprToString(e.Expr))
 
 	case *ast.InExpr:
-		left := exprToString(e.Left)
-		values := make([]string, len(e.Values))
-		for i, v := range e.Values {
-			values[i] = exprToString(v)
+		if e.Subquery != nil || e.Array != nil {
+			return "?"
 		}
-		not := ""
-		if e.Not {
-			not = "NOT "
-		}
-		return fmt.Sprintf("%s %sIN (%s)", left, not, strings.Join(values, ", "))
+		return fmt.Sprintf("(%s %sIN (%s))", exprToString(e.Left), not(e.Not), listSQL(e.Values))
 
 	case *ast.BetweenExpr:
-		val := exprToString(e.Expr)
-		low := exprToString(e.Low)
-		high := exprToString(e.High)
-		not := ""
-		if e.Not {
-			not = "NOT "
-		}
-		return fmt.Sprintf("%s %sBETWEEN %s AND %s", val, not, low, high)
+		return fmt.Sprintf("(%s %sBETWEEN %s AND %s)", exprToString(e.Expr), not(e.Not), exprToString(e.Low), exprToString(e.High))
 
 	case *ast.LikeExpr:
-		left := exprToString(e.Expr)
-		pattern := exprToString(e.Pattern)
 		op := "LIKE"
 		if e.CaseInsensitive {
 			op = "ILIKE"
 		}
-		not := ""
-		if e.Not {
-			not = "NOT "
-		}
-		return fmt.Sprintf("%s %s%s %s", left, not, op, pattern)
+		return fmt.Sprintf("(%s %s%s %s)", exprToString(e.Expr), not(e.Not), op, exprToString(e.Pattern))
 
 	case *ast.FunctionExpr:
-		args := make([]string, len(e.Args))
-		for i, arg := range e.Args {
-			args[i] = exprToString(arg)
+		if strings.EqualFold(e.Name, "EXTRACT") && len(e.Args) == 2 {
+			return fmt.Sprintf("DATE_PART(%s)", listSQL(e.Args))
 		}
-		return fmt.Sprintf("%s(%s)", e.Name, strings.Join(args, ", "))
+		if e.Name == "ARRAY" {
+			return "ARRAY[" + listSQL(e.Args) + "]"
+		}
+		return fmt.Sprintf("%s(%s)", e.Name, listSQL(e.Args))
 
 	case *ast.CaseExpr:
 		var sb strings.Builder
 		sb.WriteString("CASE")
 		if e.Operand != nil {
-			sb.WriteString(" ")
-			sb.WriteString(exprToString(e.Operand))
+			sb.WriteString(" " + exprToString(e.Operand))
 		}
 		for _, when := range e.Whens {
-			sb.WriteString(" WHEN ")
-			sb.WriteString(exprToString(when.Condition))
-			sb.WriteString(" THEN ")
-			sb.WriteString(exprToString(when.Result))
+			fmt.Fprintf(&sb, " WHEN %s THEN %s", exprToString(when.Condition), exprToString(when.Result))
 		}
 		if e.Else != nil {
-			sb.WriteString(" ELSE ")
-			sb.WriteString(exprToString(e.Else))
+			sb.WriteString(" ELSE " + exprToString(e.Else))
 		}
-		sb.WriteString(" END")
-		return sb.String()
+		return sb.String() + " END"
 
 	case *ast.IsNullExpr:
-		if e.Not {
-			return fmt.Sprintf("%s IS NOT NULL", exprToString(e.Expr))
-		}
-		return fmt.Sprintf("%s IS NULL", exprToString(e.Expr))
+		return fmt.Sprintf("(%s IS %sNULL)", exprToString(e.Expr), not(e.Not))
 
 	case *ast.CastExpr:
-		return fmt.Sprintf("CAST(%s AS %s)", exprToString(e.Expr), e.TargetType)
-
-	default:
-		return "?"
+		if e.Elem != catalog.TypeUnknown {
+			return fmt.Sprintf("CAST(%s AS %s[])", exprToString(e.Expr), e.Elem)
+		}
+		return fmt.Sprintf("CAST(%s AS %s)", exprToString(e.Expr), catalog.TypeSQL(e.TargetType, e.Length))
 	}
+	return "?"
+}
+
+var operators = map[token.TokenType]string{
+	token.TOKEN_EQ:      "=",
+	token.TOKEN_NE:      "<>",
+	token.TOKEN_LT:      "<",
+	token.TOKEN_LE:      "<=",
+	token.TOKEN_GT:      ">",
+	token.TOKEN_GE:      ">=",
+	token.TOKEN_AND:     "AND",
+	token.TOKEN_OR:      "OR",
+	token.TOKEN_PLUS:    "+",
+	token.TOKEN_MINUS:   "-",
+	token.TOKEN_STAR:    "*",
+	token.TOKEN_SLASH:   "/",
+	token.TOKEN_PERCENT: "%",
+	token.TOKEN_CONCAT:  "||",
+
+	token.TOKEN_BIT_AND:     "&",
+	token.TOKEN_BIT_OR:      "|",
+	token.TOKEN_SHIFT_LEFT:  "<<",
+	token.TOKEN_SHIFT_RIGHT: ">>",
+
+	token.TOKEN_REGEX:        "~",
+	token.TOKEN_REGEX_CI:     "~*",
+	token.TOKEN_NOT_REGEX:    "!~",
+	token.TOKEN_NOT_REGEX_CI: "!~*",
 }
 
 // tokenToOperator converts a token type to its SQL string representation.
 func tokenToOperator(op token.TokenType) string {
-	switch op {
-	case token.TOKEN_EQ:
-		return "="
-	case token.TOKEN_NE:
-		return "<>"
-	case token.TOKEN_LT:
-		return "<"
-	case token.TOKEN_LE:
-		return "<="
-	case token.TOKEN_GT:
-		return ">"
-	case token.TOKEN_GE:
-		return ">="
-	case token.TOKEN_AND:
-		return "AND"
-	case token.TOKEN_OR:
-		return "OR"
-	case token.TOKEN_PLUS:
-		return "+"
-	case token.TOKEN_MINUS:
-		return "-"
-	case token.TOKEN_STAR:
-		return "*"
-	case token.TOKEN_SLASH:
-		return "/"
-	default:
-		return "?"
+	if s, ok := operators[op]; ok {
+		return s
 	}
+	return "?"
 }

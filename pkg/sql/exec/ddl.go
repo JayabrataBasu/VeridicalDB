@@ -11,6 +11,7 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/vacuum"
@@ -28,38 +29,40 @@ func (e *MVCCExecutor) columnFromDef(def ast.ColumnDef) (catalog.Column, error) 
 		HasDefault:    def.HasDefault,
 		AutoIncrement: def.AutoIncrement,
 	}
+	if sequence, ok := takesValues(def.Default); ok {
+		if err := e.checkSequenceDefault(sequence, def); err != nil {
+			return col, fmt.Errorf("invalid default value for column %s: %w", def.Name, err)
+		}
+		text, err := storable(plainNames(def.Default))
+		col.DefaultExpr = text
+		return col, err
+	}
 	if def.HasDefault && def.Default != nil {
+		changes := false // from row to row
+		visitExpr(def.Default, func(x ast.Expression) {
+			if _, ok := x.(*ast.FunctionExpr); ok {
+				changes = true
+			}
+		})
+		if changes {
+			var err error
+			if col.DefaultExpr, err = storable(def.Default); err != nil {
+				return col, fmt.Errorf("default of column %s: %w", def.Name, err)
+			}
+		}
 		val, err := e.evalExpr(def.Default, nil, nil, nil)
 		if err == nil {
 			val, err = coerceValueMVCC(val, def.Type)
+		}
+		if err == nil {
+			val, err = fit(val, def.Type, def.Length)
 		}
 		if err != nil {
 			return col, fmt.Errorf("invalid default value for column %s: %w", def.Name, err)
 		}
 		col.DefaultValue = &val
 	}
-	if def.Check != nil {
-		// Stored as text, so it must read back as the same condition.
-		col.CheckExpr = exprToString(def.Check)
-		back, err := parse.NewParser(col.CheckExpr).ParseExpression()
-		if err != nil || exprToString(back) != col.CheckExpr {
-			return col, fmt.Errorf("the CHECK constraint of column %s uses an expression that is not supported there", def.Name)
-		}
-	}
 	return col, nil
-}
-
-func (e *MVCCExecutor) executeDrop(stmt *ast.DropTableStmt) (*Result, error) {
-	meta, err := e.mtm.Catalog().GetTable(stmt.TableName)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.dropTable(meta); err != nil {
-		return nil, err
-	}
-	return &Result{
-		Message: fmt.Sprintf("Table '%s' dropped.", stmt.TableName),
-	}, nil
 }
 
 // dropTable removes a table of any database and everything that belongs to it.
@@ -68,7 +71,7 @@ func (e *MVCCExecutor) dropTable(meta *catalog.TableMeta) error {
 		return err
 	}
 	name := meta.QualifiedName()
-	var errs []error
+	errs := []error{e.mtm.Catalog().DropSequences(func(s *catalog.Sequence) bool { return s.TableID == meta.ID })}
 	if e.indexMgr != nil {
 		for _, idx := range e.indexMgr.ListIndexes(name) {
 			errs = append(errs, e.indexMgr.DropIndex(idx.Name))
@@ -87,133 +90,6 @@ func (e *MVCCExecutor) dropTable(meta *catalog.TableMeta) error {
 		return fmt.Errorf("table %s was dropped, but not everything that belonged to it: %w", meta.Name, err)
 	}
 	return nil
-}
-
-// executeAlter handles ALTER TABLE statements.
-func (e *MVCCExecutor) executeAlter(stmt *ast.AlterTableStmt) (*Result, error) {
-	meta, err := e.mtm.GetTableMeta(stmt.TableName)
-	if err != nil {
-		return nil, fmt.Errorf("table %q does not exist", stmt.TableName)
-	}
-	column := func(name string) (int, error) {
-		i := slices.IndexFunc(meta.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
-		if i < 0 {
-			return 0, fmt.Errorf("column %q does not exist in table %q", name, stmt.TableName)
-		}
-		return i, nil
-	}
-	alter := func(change func(*catalog.TableMeta)) error {
-		_, err := e.mtm.AlterTable(stmt.TableName, func(m *catalog.TableMeta) error {
-			change(m)
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("failed to update table metadata: %w", err)
-		}
-		return nil
-	}
-
-	switch stmt.Action {
-	case "ADD COLUMN":
-		if _, err := column(stmt.ColumnDef.Name); err == nil {
-			return nil, fmt.Errorf("column %q already exists in table %q", stmt.ColumnDef.Name, stmt.TableName)
-		}
-		col, err := e.columnFromDef(*stmt.ColumnDef)
-		if err != nil {
-			return nil, err
-		}
-		if err := alter(func(m *catalog.TableMeta) { m.AddColumn(col) }); err != nil {
-			return nil, err
-		}
-		return &Result{Message: fmt.Sprintf("Column %q added to table %q.", stmt.ColumnDef.Name, stmt.TableName)}, nil
-
-	case "DROP COLUMN":
-		i, err := column(stmt.ColumnName)
-		if err != nil {
-			return nil, err
-		}
-		name := meta.Columns[i].Name
-		if len(meta.Columns) == 1 {
-			return nil, fmt.Errorf("cannot drop column %q: it is the only column of table %q", name, stmt.TableName)
-		}
-		if use := e.columnUse(meta, i); use != "" {
-			return nil, fmt.Errorf("cannot drop column %q: it is used by %s", name, use)
-		}
-		// Indexes go first: one on a missing column would make every insert fail.
-		if err := e.dropColumnIndexes(meta, name); err != nil {
-			return nil, err
-		}
-		if err := alter(func(m *catalog.TableMeta) { m.DropColumn(i) }); err != nil {
-			return nil, err
-		}
-		return &Result{Message: fmt.Sprintf("Column %q dropped from table %q.", stmt.ColumnName, stmt.TableName)}, nil
-
-	case "RENAME TO":
-		renamed, err := e.mtm.AlterTable(stmt.TableName, func(m *catalog.TableMeta) error {
-			m.Name = stmt.NewName
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to rename table: %w", err)
-		}
-		if err := e.tableRenamed(meta.QualifiedName(), renamed.QualifiedName()); err != nil {
-			return nil, err
-		}
-		return &Result{Message: fmt.Sprintf("Table %q renamed to %q.", stmt.TableName, stmt.NewName)}, nil
-
-	case "RENAME COLUMN":
-		i, err := column(stmt.ColumnName)
-		if err != nil {
-			return nil, err
-		}
-		if j, err := column(stmt.NewName); err == nil && j != i {
-			return nil, fmt.Errorf("column %q already exists in table %q", stmt.NewName, stmt.TableName)
-		}
-		if err := alter(func(m *catalog.TableMeta) { m.RenameColumn(i, stmt.NewName) }); err != nil {
-			return nil, err
-		}
-		old, table := meta.Columns[i].Name, meta.QualifiedName()
-		if e.indexMgr != nil {
-			err = errors.Join(err, e.indexMgr.RenameColumn(table, old, stmt.NewName))
-		}
-		if e.ftsMgr != nil {
-			err = errors.Join(err, e.ftsMgr.RenameColumn(table, old, stmt.NewName))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("column was renamed, but not in every index: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Column %q renamed to %q in table %q.", stmt.ColumnName, stmt.NewName, stmt.TableName)}, nil
-
-	case "ADD CONSTRAINT":
-		if stmt.ConstraintType != "UNIQUE" {
-			return nil, fmt.Errorf("unsupported constraint type: %s", stmt.ConstraintType)
-		}
-		var cols []int
-		var names []string
-		for _, name := range stmt.ConstraintCols {
-			i, err := column(name)
-			if err != nil {
-				return nil, err
-			}
-			cols = append(cols, i)
-			names = append(names, meta.Columns[i].Name)
-		}
-		if len(cols) == 1 {
-			if err := e.findDuplicate(meta, cols[0]); err != nil {
-				return nil, fmt.Errorf("cannot add unique constraint: %w", err)
-			}
-			if err := alter(func(m *catalog.TableMeta) { m.Columns[cols[0]].Unique = true }); err != nil {
-				return nil, err
-			}
-		} else if err := e.createIndex(meta, stmt.ConstraintName, names, true, nil); err != nil {
-			// A unique index enforces it: only the combination must be unique.
-			return nil, fmt.Errorf("cannot add unique constraint: %w", err)
-		}
-		return &Result{Message: fmt.Sprintf("Unique constraint %q added to table %q.", stmt.ConstraintName, stmt.TableName)}, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported ALTER TABLE action: %s", stmt.Action)
-	}
 }
 
 // tableRenamed updates everything that refers to a table by name.
@@ -261,13 +137,10 @@ func (e *MVCCExecutor) columnUse(meta *catalog.TableMeta, i int) string {
 		return "the table's partitioning"
 	}
 	for j, col := range meta.Columns {
-		if j != i && catalog.MentionsColumn(col.CheckExpr, name) {
-			return fmt.Sprintf("the CHECK constraint of column %q", col.Name)
-		}
-	}
-	for _, fk := range meta.ForeignKeys {
-		if containsFold(fk.Columns, name) {
-			return "a foreign key of the table"
+		for _, check := range col.Checks {
+			if j != i && catalog.MentionsColumn(check.Expr, name) {
+				return fmt.Sprintf("the CHECK constraint %q", check.Name)
+			}
 		}
 	}
 	for _, ref := range e.referencingKeys(meta) {
@@ -276,6 +149,16 @@ func (e *MVCCExecutor) columnUse(meta *catalog.TableMeta, i int) string {
 		}
 	}
 	return ""
+}
+
+// storable returns an expression as SQL text that reads back as the same.
+func storable(expr ast.Expression) (string, error) {
+	text := exprToString(expr)
+	back, err := parse.NewParser(text).ParseExpression()
+	if err != nil || exprToString(back) != text {
+		return "", sqlstate.Errorf(sqlstate.FeatureNotSupported, "it uses an expression that is not supported there")
+	}
+	return text, nil
 }
 
 func containsFold(names []string, name string) bool {
@@ -294,7 +177,7 @@ func (e *MVCCExecutor) referencingKeys(meta *catalog.TableMeta) []referencingKey
 	cat := e.mtm.Catalog()
 	for _, table := range cat.AllTables() {
 		for _, fk := range table.ForeignKeys {
-			if fk.RefTable != meta.Name {
+			if !strings.EqualFold(fk.RefTable, meta.Name) {
 				continue
 			}
 			if target, err := cat.ForDatabase(table.Database).GetTable(fk.RefTable); err == nil && target.ID == meta.ID {
@@ -386,6 +269,11 @@ func (e *MVCCExecutor) executeVacuum(stmt *ast.VacuumStmt) (*Result, error) {
 func Vacuum(ctx context.Context, mtm *catalog.MVCCTableManager, idxMgr *btree.IndexManager, tables []*catalog.TableMeta, full bool) ([]*vacuum.VacuumResult, *vacuum.Metrics) {
 	defer mtm.LockVacuum()()
 
+	for _, meta := range tables {
+		if err := mtm.ForDatabase(meta.Database).SaveIDs(meta); err != nil {
+			return []*vacuum.VacuumResult{{TableName: meta.QualifiedName(), Error: err}}, &vacuum.Metrics{}
+		}
+	}
 	metas := make(map[string]*catalog.TableMeta, len(tables))
 	names := make([]string, len(tables))
 	for i, meta := range tables {

@@ -10,9 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 )
 
 var (
@@ -23,7 +27,7 @@ var (
 	// ErrInvalidPassword is returned when password doesn't match.
 	ErrInvalidPassword = errors.New("invalid password")
 	// ErrAccessDenied is returned when user lacks required privilege.
-	ErrAccessDenied = errors.New("access denied")
+	ErrAccessDenied = sqlstate.Errorf(sqlstate.InsufficientPrivilege, "access denied")
 )
 
 // User represents a database user.
@@ -63,13 +67,23 @@ func generateRandomPassword(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// NewUserCatalog creates a new user catalog.
+// NewUserCatalog opens the users of a data directory. If there are none, it
+// creates admin, and prints the password unless the environment sets it.
 func NewUserCatalog(dataDir string) (*UserCatalog, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+	uc, password, err := Create(dataDir)
+	if err == nil && password != "" {
+		fmt.Printf("Created default admin user 'admin' with password: %s\n", password)
+	}
+	return uc, err
+}
+
+// Create is like NewUserCatalog, but returns the password it generated, if any.
+func Create(dataDir string) (uc *UserCatalog, generated string, err error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create data dir: %w", err)
 	}
 
-	uc := &UserCatalog{
+	uc = &UserCatalog{
 		users:    make(map[string]*User),
 		dataDir:  dataDir,
 		filePath: filepath.Join(dataDir, "users.json"),
@@ -77,7 +91,7 @@ func NewUserCatalog(dataDir string) (*UserCatalog, error) {
 
 	// Load existing users
 	if err := uc.load(); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("load users: %w", err)
+		return nil, "", fmt.Errorf("load users: %w", err)
 	}
 
 	// Create default admin user if no users exist
@@ -86,19 +100,17 @@ func NewUserCatalog(dataDir string) (*UserCatalog, error) {
 		if adminPw == "" {
 			pw, err := generateRandomPassword(12)
 			if err != nil {
-				return nil, fmt.Errorf("generate default admin password: %w", err)
+				return nil, "", fmt.Errorf("generate default admin password: %w", err)
 			}
-			// Inform operator of generated password
-			fmt.Printf("Created default admin user 'admin' with password: %s\n", pw)
-			adminPw = pw
+			adminPw, generated = pw, pw
 		}
 
 		if err := uc.CreateUser("admin", adminPw, true); err != nil {
-			return nil, fmt.Errorf("create default admin: %w", err)
+			return nil, "", fmt.Errorf("create default admin: %w", err)
 		}
 	}
 
-	return uc, nil
+	return uc, generated, nil
 }
 
 // load reads users from disk.
@@ -131,7 +143,7 @@ func (uc *UserCatalog) save() error {
 		return err
 	}
 
-	return os.WriteFile(uc.filePath, data, 0600)
+	return storage.WriteFileAtomic(uc.filePath, data, 0o600)
 }
 
 // legacyHashPassword creates a salted SHA256 hash of the password (legacy behavior).
@@ -144,20 +156,20 @@ func legacyHashPassword(password, salt string) string {
 // Note: legacy salt generator removed; legacy accounts are migrated on first login and
 // new accounts use bcrypt without salts.
 
-// bcrypt cost to use for new password hashes.
-const bcryptCost = 12
+// HashCost is the bcrypt cost of new password hashes. Only tests change it.
+var HashCost = 12
 
 // generateBcryptHash creates a bcrypt hashed password for storage.
 func generateBcryptHash(password string) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), HashCost)
 	if err != nil {
 		return "", err
 	}
 	return string(hash), nil
 }
 
-// compareBcryptHash verifies a bcrypt hash against a plaintext password.
-func compareBcryptHash(hash, password string) error {
+// comparePassword verifies a bcrypt hash against a plaintext password.
+var comparePassword = func(hash, password string) error {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
 }
 
@@ -256,37 +268,39 @@ func (uc *UserCatalog) SetSuperuser(username string, superuser bool) error {
 // Authenticate verifies username and password.
 // If the user has a legacy SHA-256 password, upgrade it to bcrypt on successful auth.
 func (uc *UserCatalog) Authenticate(username, password string) (*User, error) {
-	uc.mu.Lock()
-	defer uc.mu.Unlock()
-
+	uc.mu.RLock()
 	user, exists := uc.users[username]
+	var hash, salt string
+	if exists {
+		hash, salt = user.PasswordHash, user.Salt
+	}
+	uc.mu.RUnlock()
 	if !exists {
 		return nil, ErrUserNotFound
 	}
 
-	// Legacy SHA-256 + salt path: verify and migrate
-	if isLegacyHash(user.PasswordHash, user.Salt) {
-		if legacyHashPassword(password, user.Salt) != user.PasswordHash {
+	// Hashing takes a while, so it is done without holding the lock.
+	if !isLegacyHash(hash, salt) {
+		if err := comparePassword(hash, password); err != nil {
 			return nil, ErrInvalidPassword
-		}
-		// Migrate to bcrypt
-		hash, err := generateBcryptHash(password)
-		if err != nil {
-			return nil, fmt.Errorf("upgrade password to bcrypt: %w", err)
-		}
-		user.PasswordHash = hash
-		user.Salt = ""
-		if err := uc.save(); err != nil {
-			return nil, fmt.Errorf("save migrated user: %w", err)
 		}
 		return user, nil
 	}
-
-	// bcrypt verification
-	if err := compareBcryptHash(user.PasswordHash, password); err != nil {
+	if legacyHashPassword(password, salt) != hash {
 		return nil, ErrInvalidPassword
 	}
-
+	upgraded, err := generateBcryptHash(password)
+	if err != nil {
+		return nil, fmt.Errorf("upgrade password to bcrypt: %w", err)
+	}
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+	if user.PasswordHash == hash { // not changed meanwhile
+		user.PasswordHash, user.Salt = upgraded, ""
+		if err := uc.save(); err != nil {
+			return nil, fmt.Errorf("save migrated user: %w", err)
+		}
+	}
 	return user, nil
 }
 
@@ -314,8 +328,43 @@ func (uc *UserCatalog) ListUsers() []string {
 	return names
 }
 
-// Grant grants a privilege on a table to a user.
-func (uc *UserCatalog) Grant(username, tableName string, priv Priv) error {
+// UserExists reports whether there is a user of that name.
+func (uc *UserCatalog) UserExists(username string) bool {
+	uc.mu.RLock()
+	defer uc.mu.RUnlock()
+	_, ok := uc.users[username]
+	return ok
+}
+
+// Grant gives a user privileges on a table.
+func (uc *UserCatalog) Grant(username, tableName string, privs ...Priv) error {
+	return uc.setPrivileges(username, tableName, func(has map[Priv]bool) {
+		for _, p := range expand(privs) {
+			has[p] = true
+		}
+	})
+}
+
+// Revoke takes privileges on a table from a user, however they were granted.
+func (uc *UserCatalog) Revoke(username, tableName string, privs ...Priv) error {
+	return uc.setPrivileges(username, tableName, func(has map[Priv]bool) {
+		for _, p := range expand(privs) {
+			delete(has, p)
+		}
+	})
+}
+
+var allPrivileges = []Priv{PrivSelect, PrivInsert, PrivUpdate, PrivDelete}
+
+// expand replaces ALL by what it stands for.
+func expand(privs []Priv) []Priv {
+	if slices.Contains(privs, PrivAll) {
+		return allPrivileges
+	}
+	return privs
+}
+
+func (uc *UserCatalog) setPrivileges(username, tableName string, change func(map[Priv]bool)) error {
 	uc.mu.Lock()
 	defer uc.mu.Unlock()
 
@@ -323,40 +372,29 @@ func (uc *UserCatalog) Grant(username, tableName string, priv Priv) error {
 	if !exists {
 		return ErrUserNotFound
 	}
+	has := make(map[Priv]bool)
+	for _, p := range expand(user.Privileges[tableName]) {
+		has[p] = true
+	}
+	change(has)
 
+	var privs []Priv
+	for _, p := range allPrivileges {
+		if has[p] {
+			privs = append(privs, p)
+		}
+	}
+	if slices.Equal(privs, user.Privileges[tableName]) {
+		return nil
+	}
 	if user.Privileges == nil {
 		user.Privileges = make(map[string][]Priv)
 	}
-
-	// Check if already granted
-	for _, p := range user.Privileges[tableName] {
-		if p == priv || p == PrivAll {
-			return nil // Already has privilege
-		}
+	if len(privs) == 0 {
+		delete(user.Privileges, tableName)
+	} else {
+		user.Privileges[tableName] = privs
 	}
-
-	user.Privileges[tableName] = append(user.Privileges[tableName], priv)
-	return uc.save()
-}
-
-// Revoke revokes a privilege on a table from a user.
-func (uc *UserCatalog) Revoke(username, tableName string, priv Priv) error {
-	uc.mu.Lock()
-	defer uc.mu.Unlock()
-
-	user, exists := uc.users[username]
-	if !exists {
-		return ErrUserNotFound
-	}
-
-	privs := user.Privileges[tableName]
-	newPrivs := make([]Priv, 0, len(privs))
-	for _, p := range privs {
-		if p != priv {
-			newPrivs = append(newPrivs, p)
-		}
-	}
-	user.Privileges[tableName] = newPrivs
 	return uc.save()
 }
 

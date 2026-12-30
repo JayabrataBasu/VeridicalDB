@@ -81,10 +81,10 @@ func TestInformationSchema(t *testing.T) {
 	if len(result.Rows) != 2 {
 		t.Errorf("Expected 2 columns for users table, got %d", len(result.Rows))
 	}
-	if result.Rows[0][1].Text != "id" || result.Rows[0][2].Text != "INT" {
+	if result.Rows[0][1].Text != "id" || result.Rows[0][2].Text != "integer" {
 		t.Errorf("Unexpected column info: %v", result.Rows[0])
 	}
-	if result.Rows[1][1].Text != "name" || result.Rows[1][2].Text != "TEXT" {
+	if result.Rows[1][1].Text != "name" || result.Rows[1][2].Text != "text" {
 		t.Errorf("Unexpected column info: %v", result.Rows[1])
 	}
 

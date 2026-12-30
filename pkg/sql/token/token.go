@@ -1,7 +1,10 @@
 // Package token defines the lexical tokens of the VeridicalDB SQL dialect.
 package token
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // TokenType represents the type of a token.
 type TokenType int
@@ -349,6 +352,18 @@ const (
 	TOKEN_FUNCTION     // FUNCTION keyword
 	TOKEN_RETURNS      // RETURNS keyword
 	TOKEN_VOID         // VOID return type
+
+	TOKEN_RETURNING    // RETURNING keyword
+	TOKEN_TYPECAST     // ::
+	TOKEN_PERCENT      // %
+	TOKEN_BIT_AND      // &
+	TOKEN_BIT_OR       // |
+	TOKEN_SHIFT_LEFT   // <<
+	TOKEN_SHIFT_RIGHT  // >>
+	TOKEN_REGEX        // ~
+	TOKEN_REGEX_CI     // ~*
+	TOKEN_NOT_REGEX    // !~
+	TOKEN_NOT_REGEX_CI // !~*
 )
 
 var keywords = map[string]TokenType{
@@ -585,6 +600,75 @@ var keywords = map[string]TokenType{
 	"FUNCTION":   TOKEN_FUNCTION,
 	"RETURNS":    TOKEN_RETURNS,
 	"VOID":       TOKEN_VOID,
+	"RETURNING":  TOKEN_RETURNING,
+}
+
+// reserved holds the keywords that cannot be the name of a table or column
+// unless they are quoted.
+var reserved = map[TokenType]bool{
+	TOKEN_SELECT: true, TOKEN_FROM: true, TOKEN_WHERE: true, TOKEN_INTO: true, TOKEN_CREATE: true, TOKEN_TABLE: true,
+	TOKEN_AND: true, TOKEN_OR: true, TOKEN_NOT: true, TOKEN_NULL: true, TOKEN_TRUE: true, TOKEN_FALSE: true,
+	TOKEN_PRIMARY: true, TOKEN_UNIQUE: true, TOKEN_ON: true, TOKEN_USING: true, TOKEN_COLUMN: true, TOKEN_ORDER: true,
+	TOKEN_ASC: true, TOKEN_DESC: true, TOKEN_LIMIT: true, TOKEN_OFFSET: true, TOKEN_GROUP: true, TOKEN_HAVING: true,
+	TOKEN_DISTINCT: true, TOKEN_JOIN: true, TOKEN_INNER: true, TOKEN_LEFT: true, TOKEN_RIGHT: true, TOKEN_FULL: true,
+	TOKEN_CROSS: true, TOKEN_OUTER: true, TOKEN_IN: true, TOKEN_BETWEEN: true, TOKEN_AS: true, TOKEN_LIKE: true,
+	TOKEN_ILIKE: true, TOKEN_TO: true, TOKEN_CASE: true, TOKEN_WHEN: true, TOKEN_THEN: true, TOKEN_ELSE: true,
+	TOKEN_END: true, TOKEN_CHECK: true, TOKEN_REFERENCES: true, TOKEN_FOREIGN: true, TOKEN_CONSTRAINT: true,
+	TOKEN_UNION: true, TOKEN_INTERSECT: true, TOKEN_EXCEPT: true, TOKEN_ALL: true, TOKEN_WITH: true, TOKEN_GRANT: true,
+	TOKEN_FOR: true, TOKEN_LATERAL: true, TOKEN_IS: true, TOKEN_CURRENT_TIMESTAMP: true, TOKEN_CURRENT_DATE: true,
+	TOKEN_RETURNING: true, TOKEN_MAXVALUE: true, TOKEN_SET: true, TOKEN_VALUES: true, TOKEN_CAST: true, TOKEN_EXISTS: true,
+}
+
+var symbols = map[TokenType]string{
+	TOKEN_EOF: "end of input", TOKEN_IDENT: "a name", TOKEN_INT: "an integer", TOKEN_FLOAT: "a number", TOKEN_STRING: "a string",
+	TOKEN_COMMA: ",", TOKEN_SEMICOLON: ";", TOKEN_LPAREN: "(", TOKEN_RPAREN: ")", TOKEN_LBRACKET: "[", TOKEN_RBRACKET: "]",
+	TOKEN_STAR: "*", TOKEN_PLUS: "+", TOKEN_MINUS: "-", TOKEN_SLASH: "/", TOKEN_EQ: "=", TOKEN_NE: "<>", TOKEN_LT: "<",
+	TOKEN_LE: "<=", TOKEN_GT: ">", TOKEN_GE: ">=", TOKEN_TYPECAST: "::", TOKEN_PERCENT: "%", TOKEN_CONCAT: "||",
+	TOKEN_BIT_AND: "&", TOKEN_BIT_OR: "|", TOKEN_SHIFT_LEFT: "<<", TOKEN_SHIFT_RIGHT: ">>",
+	TOKEN_REGEX: "~", TOKEN_REGEX_CI: "~*", TOKEN_NOT_REGEX: "!~", TOKEN_NOT_REGEX_CI: "!~*",
+	TOKEN_PLACEHOLDER: "a parameter", TOKEN_DOLLAR_QUOTE: "a $$ string", TOKEN_COLON_EQ: ":=", TOKEN_ILLEGAL: "an invalid character",
+	TOKEN_ARROW: "->", TOKEN_ARROW_TEXT: "->>",
+}
+
+var keywordNames = func() map[TokenType]string {
+	names := make(map[TokenType]string)
+	for word, t := range keywords {
+		if old, ok := names[t]; !ok || word < old {
+			names[t] = word
+		}
+	}
+	return names
+}()
+
+// String returns the token as it is written, or a description, for messages.
+func (t TokenType) String() string {
+	if s, ok := symbols[t]; ok {
+		return s
+	}
+	if s, ok := keywordNames[t]; ok {
+		return s
+	}
+	return "token " + strconv.Itoa(int(t))
+}
+
+// IsReserved reports whether t is a keyword that must be quoted to be a name.
+func (t TokenType) IsReserved() bool { return reserved[t] }
+
+// IsKeyword reports whether t is a keyword.
+func (t TokenType) IsKeyword() bool { return keywordNames[t] != "" }
+
+// QuoteName returns name as it must be written in SQL to be read back as that
+// name.
+func QuoteName(name string) string {
+	plain := name != "" && LookupKeyword(name) == TOKEN_IDENT
+	for i, r := range name {
+		letter := r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		plain = plain && (letter || i > 0 && r >= '0' && r <= '9')
+	}
+	if plain {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // Token represents a lexical token.
@@ -592,6 +676,7 @@ type Token struct {
 	Type    TokenType
 	Literal string
 	Pos     int
+	Quoted  bool // a name written in double quotes
 }
 
 // LookupKeyword returns the keyword token for ident, or TOKEN_IDENT if ident is

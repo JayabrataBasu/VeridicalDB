@@ -1,6 +1,10 @@
 package txn
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
+)
 
 var (
 	// ErrTxNotFound is returned when a transaction ID is not found.
@@ -14,8 +18,24 @@ var (
 
 	// ErrSerializationFailure is returned when a transaction cannot be serialized
 	// (e.g., write-write conflict in serializable isolation).
-	ErrSerializationFailure = errors.New("serialization failure")
+	ErrSerializationFailure = sqlstate.Errorf(sqlstate.SerializationFailure, "serialization failure")
+
+	// ErrDeadlock is returned when transactions wait for each other.
+	ErrDeadlock = sqlstate.Errorf("40P01", "deadlock detected: another transaction is waiting for this one")
+
+	// ErrLockTimeout is returned when another transaction does not end in time.
+	ErrLockTimeout = sqlstate.Errorf("55P03", "gave up waiting for another transaction that is changing the same row")
 
 	// ErrTupleNotVisible is returned when a tuple is not visible to the current transaction.
 	ErrTupleNotVisible = errors.New("tuple not visible")
 )
+
+// BusyError says that something cannot be decided until another transaction
+// ends. It is a serialization failure to those that do not wait.
+type BusyError struct{ With TxID }
+
+func (e *BusyError) Error() string {
+	return "could not serialize access: another transaction is changing the same row"
+}
+
+func (e *BusyError) Unwrap() error { return ErrSerializationFailure }

@@ -8,16 +8,17 @@ set -e
 echo "=== VeridicalDB Smoke Test ==="
 echo ""
 
-# Build the CLI
-echo "[SETUP] Building CLI binary..."
-cd /home/jayabratabasu/VeridicalDB  #had to adjust this because I am on a new system.
-go build -o veridicaldb ./cmd/veridicaldb
-echo "[SETUP] Build complete."
+cd "$(dirname "$0")/.."
 
 # Clean up any previous test data (use fresh data dir each time)
 TEST_DIR="/tmp/veridical_smoke_test_$$"
 rm -rf "$TEST_DIR"
-mkdir -p "$TEST_DIR/data"
+mkdir -p "$TEST_DIR"
+trap 'rm -rf "$TEST_DIR"' EXIT
+
+echo "[SETUP] Building CLI binary..."
+go build -o "$TEST_DIR/veridicaldb" ./cmd/veridicaldb
+echo "[SETUP] Build complete."
 
 # Create config with correct nested structure
 cat > "$TEST_DIR/config.yaml" << EOF
@@ -29,7 +30,7 @@ EOF
 
 # Initialize the fresh database directory
 echo "[SETUP] Initializing database..."
-./veridicaldb init "$TEST_DIR/data"
+"$TEST_DIR/veridicaldb" init --config "$TEST_DIR/config.yaml" "$TEST_DIR/data"
 echo "[SETUP] Database initialized."
 
 echo ""
@@ -38,7 +39,7 @@ echo ""
 
 # Run the CLI with test commands
 # Note: 'admin' user is auto-created on init, so we create different users
-OUTPUT=$(./veridicaldb --config "$TEST_DIR/config.yaml" << 'EOF'
+OUTPUT=$("$TEST_DIR/veridicaldb" --config "$TEST_DIR/config.yaml" << 'EOF'
 CREATE USER testuser WITH PASSWORD 'secret123';
 CREATE USER readonly WITH PASSWORD 'readpass';
 CREATE TABLE orphan (id INT);
@@ -343,7 +344,7 @@ check "CREATE USER readonly" "User.*created\|readonly"
 check "CREATE DATABASE testdb" "Database.*created\|CREATE DATABASE"
 check "CREATE DATABASE analytics" "Database.*created\|analytics"
 check "SHOW DATABASES" "default"
-check "CREATE TABLE without DB fails" "no database selected"
+check "CREATE TABLE before USE goes to default" "Table .orphan. created"
 
 echo ""
 echo "--- DDL: Table Operations ---"

@@ -9,7 +9,11 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 )
+
+// Authorize returns an error if the user may not run stmt.
+func (s *Session) Authorize(stmt ast.Statement) error { return s.authorize(stmt) }
 
 // authorize checks that the authenticated user may run stmt: that they may read
 // every table it mentions, wherever that is, and have the right to what it does
@@ -33,6 +37,15 @@ func (s *Session) authorize(stmt ast.Statement) error {
 		return fmt.Errorf("%w: only superusers can %s", auth.ErrAccessDenied, what)
 	}
 
+	if with := ast.WithOf(stmt); with != nil {
+		for _, cte := range with.CTEs {
+			if cte.Change != nil {
+				if err := s.authorize(cte.Change); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	switch stmt := stmt.(type) {
 	case *ast.PrepareStmt:
 		return nil // checked when executed
@@ -41,13 +54,22 @@ func (s *Session) authorize(stmt ast.Statement) error {
 
 	case *ast.InsertStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivInsert)
+		if err == nil && len(stmt.Returning) > 0 {
+			err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
+		}
 		if c := stmt.OnConflict; err == nil && c != nil && !c.DoNothing {
 			err = s.checkPrivilege(stmt.TableName, auth.PrivUpdate)
 		}
 	case *ast.UpdateStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivUpdate)
+		if err == nil && len(stmt.Returning) > 0 {
+			err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
+		}
 	case *ast.DeleteStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivDelete)
+		if err == nil && len(stmt.Returning) > 0 {
+			err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
+		}
 	case *ast.TruncateTableStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivDelete)
 	case *ast.MergeStmt:
@@ -55,17 +77,54 @@ func (s *Session) authorize(stmt ast.Statement) error {
 
 	case *ast.CreateTableStmt:
 		for _, col := range stmt.Columns {
-			if col.ReferencesTable != "" {
+			if col.ReferencesTable != "" && !strings.EqualFold(col.ReferencesTable, stmt.TableName) {
 				err = errors.Join(err, s.checkPrivilege(col.ReferencesTable, auth.PrivSelect))
 			}
 		}
 		for _, fk := range stmt.ForeignKeys {
-			err = errors.Join(err, s.checkPrivilege(fk.RefTable, auth.PrivSelect))
+			if !strings.EqualFold(fk.RefTable, stmt.TableName) {
+				err = errors.Join(err, s.checkPrivilege(fk.RefTable, auth.PrivSelect))
+			}
 		}
 	case *ast.DropTableStmt:
-		err = s.checkOwner(stmt.TableName)
+		for _, name := range append([]string{stmt.TableName}, stmt.Others...) {
+			err = errors.Join(err, s.checkOwner(name))
+		}
 	case *ast.AlterTableStmt:
+		if stmt.Then != nil {
+			if err := s.authorize(stmt.Then); err != nil {
+				return err
+			}
+		}
 		err = s.checkOwner(stmt.TableName)
+		if stmt.Constraint != nil {
+			for _, fk := range stmt.Constraint.ForeignKeys {
+				err = errors.Join(err, s.checkPrivilege(fk.RefTable, auth.PrivSelect))
+			}
+		}
+	case *ast.AlterSequenceStmt:
+		if o := stmt.Options; o.OwnerTable != "" {
+			err = s.checkOwner(o.OwnerTable)
+		}
+		if seq := s.mtm.Catalog().GetSequence(stmt.Name); err == nil && seq != nil {
+			err = s.mayChangeSequence(seq, nil)
+		}
+	case *ast.CreateSequenceStmt:
+		if o := stmt.Options; o.OwnerTable != "" {
+			err = s.checkOwner(o.OwnerTable)
+		}
+	case *ast.DropSequenceStmt:
+		for _, name := range stmt.Names {
+			if seq := s.mtm.Catalog().GetSequence(name); err == nil && seq != nil {
+				err = s.mayChangeSequence(seq, nil)
+			}
+		}
+	case *ast.CreateViewStmt:
+		if stmt.OrReplace {
+			err = s.checkViewOwner(stmt.ViewName)
+		}
+	case *ast.DropViewStmt:
+		err = s.checkViewOwner(stmt.ViewName)
 	case *ast.CreateIndexStmt:
 		err = s.checkOwner(stmt.TableName)
 	case *ast.CreateFTSIndexStmt:
@@ -76,7 +135,7 @@ func (s *Session) authorize(stmt ast.Statement) error {
 		err = s.checkOwner(stmt.TableName)
 	case *ast.DropIndexStmt:
 		if s.idxMgr != nil {
-			if idx, findErr := s.findIndex(stmt.IndexName); findErr == nil {
+			if idx := s.executor.findIndex(stmt.IndexName); idx != nil {
 				err = s.checkQualifiedOwner(idx.TableName)
 			}
 		}
@@ -116,14 +175,11 @@ func (s *Session) authorize(stmt ast.Statement) error {
 func (s *Session) checkReads(node any, seen map[string]bool) error {
 	tables, ctes := make(map[string]bool), make(map[string]bool)
 	collectReads(reflect.ValueOf(node), tables, ctes)
-	for name := range tables {
-		if strings.HasPrefix(strings.ToLower(name), "information_schema.") {
+	for name, locked := range tables {
+		if _, ok := virtualTable(name); ok {
 			continue
 		}
-		s.executor.viewsMu.RLock()
-		view := s.executor.views[name]
-		s.executor.viewsMu.RUnlock()
-		if view != nil {
+		if view := s.executor.view(name); view != nil {
 			if !seen[name] {
 				seen[name] = true
 				if err := s.checkReads(view.Query, seen); err != nil {
@@ -142,19 +198,22 @@ func (s *Session) checkReads(node any, seen map[string]bool) error {
 		if err := s.checkPrivilege(name, auth.PrivSelect); err != nil {
 			return err
 		}
+		if locked {
+			if err := s.checkPrivilege(name, auth.PrivUpdate); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-var astPackage = reflect.TypeOf(ast.SelectStmt{}).PkgPath()
-
 // collectReads finds the tables that rows are read from anywhere below v, and
-// the names defined by WITH clauses. It visits every field, so an expression
+// the names defined by WITH clauses. In tables, true means that rows are locked. It visits every field, so an expression
 // added to the AST later cannot be overlooked.
 func collectReads(v reflect.Value, tables, ctes map[string]bool) {
 	add := func(name string) {
 		if name != "" {
-			tables[name] = true
+			tables[name] = tables[name]
 		}
 	}
 	switch v.Kind() {
@@ -173,12 +232,14 @@ func collectReads(v reflect.Value, tables, ctes map[string]bool) {
 		switch n := v.Interface().(type) {
 		case ast.SelectStmt:
 			add(n.TableName)
+			if n.Lock != nil {
+				tables[n.TableName] = true
+				for _, join := range n.Joins {
+					tables[join.TableName] = true
+				}
+			}
 		case ast.JoinClause:
 			add(n.TableName)
-		case ast.UpdateStmt:
-			add(n.FromTable)
-		case ast.DeleteStmt:
-			add(n.UsingTable)
 		case ast.MergeStmt:
 			add(n.SourceTable)
 		case ast.CTE:
@@ -209,6 +270,13 @@ func (s *Session) checkOwner(tableName string) error {
 		return nil
 	}
 	return s.requireOwner(meta)
+}
+
+func (s *Session) checkViewOwner(name string) error {
+	if view := s.mtm.Catalog().GetView(name); view != nil && view.Owner != s.currentUser {
+		return fmt.Errorf("%w: user %q does not own view %s", auth.ErrAccessDenied, s.currentUser, name)
+	}
+	return nil
 }
 
 func (s *Session) checkQualifiedOwner(name string) error {
@@ -264,6 +332,66 @@ func (s *Session) disown(username string) error {
 			return nil
 		}); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func noSuchUser(name string) error {
+	return sqlstate.Errorf(sqlstate.UndefinedObject, "role %q does not exist", name)
+}
+
+// changePrivileges does what GRANT and REVOKE have in common: it calls change
+// for every user and table, once it is sure that all exist and that the current
+// user may decide about them.
+func (s *Session) changePrivileges(g ast.Privileges, change func(user, table string, privs ...auth.Priv) error) error {
+	if s.userCat == nil {
+		return errors.New("user management not enabled (no user catalog)")
+	}
+	for _, name := range g.Users {
+		if !s.userCat.UserExists(name) {
+			return noSuchUser(name)
+		}
+	}
+	if g.Other != "" {
+		return nil // everyone has these rights
+	}
+	if err := s.requireDatabaseSelected(); err != nil {
+		return err
+	}
+	superuser := s.currentUser == ""
+	if user, err := s.userCat.GetUser(s.currentUser); err == nil && user.Superuser {
+		superuser = true
+	}
+	names := g.Tables
+	if g.AllTables {
+		names = s.mtm.ListTables()
+	}
+	var tables []string
+	for _, name := range names {
+		meta, err := s.mtm.Catalog().GetTable(name)
+		if err != nil {
+			if s.executor.view(name) != nil {
+				return sqlstate.Errorf(sqlstate.FeatureNotSupported, "%s is a view: grant privileges on the tables that it reads instead", name)
+			}
+			return sqlstate.Errorf(sqlstate.UndefinedTable, "relation %q does not exist", name)
+		}
+		if !superuser {
+			if err := s.requireOwner(meta); err != nil {
+				return err
+			}
+		}
+		tables = append(tables, meta.QualifiedName())
+	}
+	privs := make([]auth.Priv, len(g.Names))
+	for i, name := range g.Names {
+		privs[i] = auth.Priv(name)
+	}
+	for _, user := range g.Users {
+		for _, table := range tables {
+			if err := change(user, table, privs...); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

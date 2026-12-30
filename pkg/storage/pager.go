@@ -240,10 +240,8 @@ func (p *Pager) ClearPageLSN(pageID uint32) {
 	delete(p.pageLSNs, pageID)
 }
 
-// Sync flushes all pending writes to disk without closing.
+// Sync makes all writes so far durable. Reads and writes can go on meanwhile.
 func (p *Pager) Sync() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	return p.file.Sync()
 }
 

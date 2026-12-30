@@ -194,7 +194,7 @@ func TestIndexServesOlderSnapshots(t *testing.T) {
 	_, db, s := newRecoveryDB(t)
 	mustExec(t, s, `CREATE INDEX kv ON k (v)`)
 	old := sessionOn(t, db, "d")
-	mustExec(t, old, `BEGIN`)
+	execAll(t, old, `BEGIN ISOLATION LEVEL REPEATABLE READ`, `SELECT 1`)
 	mustExec(t, s, `DELETE FROM k WHERE id = 1`)
 	wantQuery(t, old, `SELECT id FROM k WHERE v = 'a'`, "1")
 	wantQuery(t, s, `SELECT id FROM k WHERE v = 'a'`)
@@ -242,7 +242,7 @@ func TestUniqueIndexIgnoresDeadRows(t *testing.T) {
 func TestIndexesMatchTableAfterCrash(t *testing.T) {
 	dir, db, s := newRecoveryDB(t)
 	mustExec(t, s, `CREATE INDEX kv ON k (v)`)
-	idx, err := filepath.Glob(filepath.Join(dir, "idx_*"))
+	idx, err := filepath.Glob(filepath.Join(dir, "idx_*kv.db"))
 	if err != nil || len(idx) != 1 {
 		t.Fatalf("index files = %v, %v", idx, err)
 	}

@@ -114,10 +114,7 @@ func CanModify(header *MVCCHeader, currentTxID TxID, mgr *Manager) (bool, error)
 
 	switch state {
 	case TxInProgress:
-		// Another transaction has a pending modification
-		// In a single-threaded system, this shouldn't happen
-		// In a concurrent system, we'd wait or abort
-		return false, ErrSerializationFailure
+		return false, &BusyError{With: xmax}
 
 	case TxCommitted:
 		// The tuple was already deleted/updated by a committed transaction
