@@ -1,5 +1,9 @@
 # VeridicalDB JDBC Driver
 
+> **Use a standard PostgreSQL driver instead**, such as the PostgreSQL JDBC driver. VeridicalDB is tested
+> with those, see the [README](../../Readme.md#connect-from-your-language). This driver was
+> written for early versions of the server, and is not tested with the current one.
+
 A JDBC 4.3 compliant driver for VeridicalDB database, implementing the PostgreSQL wire protocol.
 
 ## Features

@@ -30,6 +30,8 @@ logging:
 pgwire:
   tls:
     enabled: false
+    # required: true                   # refuse clients without TLS; else their
+                                       # passwords may cross the network in clear
     # cert_file: /path/to/server.crt   # required when enabled
     # key_file:  /path/to/server.key   # required when enabled
     # ca_file:   /path/to/ca.crt       # required for client-cert verification

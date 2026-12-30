@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUserCatalog_CreateUser(t *testing.T) {
@@ -623,5 +624,47 @@ func TestUserCatalog_FilePath(t *testing.T) {
 	usersFile := filepath.Join(tmpDir, "users.json")
 	if _, err := os.Stat(usersFile); os.IsNotExist(err) {
 		t.Error("expected users.json file to be created")
+	}
+}
+
+// Checking a password is slow on purpose. Others must not have to wait for it.
+func TestAuthenticateDoesNotBlockOthers(t *testing.T) {
+	uc, err := NewUserCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := uc.CreateUser("u", "secret", false); err != nil {
+		t.Fatal(err)
+	}
+	checking, resume := make(chan bool), make(chan bool)
+	compare := comparePassword
+	defer func() { comparePassword = compare }()
+	comparePassword = func(hash, password string) error {
+		close(checking)
+		<-resume
+		return compare(hash, password)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := uc.Authenticate("u", "secret")
+		done <- err
+	}()
+	<-checking
+	read := make(chan error, 1)
+	go func() {
+		_, err := uc.GetUser("u")
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("GetUser waits for the password check")
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }

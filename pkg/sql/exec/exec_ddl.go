@@ -4,65 +4,57 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/btree"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 )
 
 // generateCreateTableDDL generates a CREATE TABLE statement from table metadata.
-func generateCreateTableDDL(meta *catalog.TableMeta) string {
-	var sb strings.Builder
-	sb.WriteString("CREATE TABLE ")
-	sb.WriteString(meta.Name)
-	sb.WriteString(" (\n")
-
-	for i, col := range meta.Schema.Columns {
-		sb.WriteString("  ")
-		sb.WriteString(col.Name)
-		sb.WriteString(" ")
-		sb.WriteString(col.Type.String())
+// indexes are those of the table.
+func generateCreateTableDDL(meta *catalog.TableMeta, indexes []*btree.IndexMeta) string {
+	var lines []string
+	primary := primaryKey(meta)
+	for _, col := range meta.Columns {
+		line := token.QuoteName(col.Name) + " " + catalog.TypeSQL(col.Type, col.Length)
 		if col.NotNull {
-			sb.WriteString(" NOT NULL")
+			line += " NOT NULL"
 		}
-		if col.HasDefault && col.DefaultValue != nil {
-			sb.WriteString(" DEFAULT ")
-			if col.DefaultValue.IsNull {
-				sb.WriteString("NULL")
-			} else {
-				switch col.DefaultValue.Type {
-				case catalog.TypeText:
-					sb.WriteString("'")
-					sb.WriteString(col.DefaultValue.Text)
-					sb.WriteString("'")
-				case catalog.TypeInt32:
-					sb.WriteString(fmt.Sprintf("%d", col.DefaultValue.Int32))
-				case catalog.TypeInt64:
-					sb.WriteString(fmt.Sprintf("%d", col.DefaultValue.Int64))
-				case catalog.TypeBool:
-					if col.DefaultValue.Bool {
-						sb.WriteString("TRUE")
-					} else {
-						sb.WriteString("FALSE")
-					}
-				default:
-					sb.WriteString(fmt.Sprintf("%v", col.DefaultValue))
-				}
-			}
+		if def := defaultSQL(col); def != "" {
+			line += " DEFAULT " + def
+		} else if col.HasDefault {
+			line += " DEFAULT NULL"
 		}
 		if col.AutoIncrement {
-			sb.WriteString(" AUTO_INCREMENT")
+			line += " AUTO_INCREMENT"
 		}
-		if col.PrimaryKey {
-			sb.WriteString(" PRIMARY KEY")
+		if col.PrimaryKey && len(primary) == 1 {
+			line += " PRIMARY KEY"
 		}
-		if i < len(meta.Schema.Columns)-1 {
-			sb.WriteString(",")
+		if col.Unique {
+			line += " UNIQUE"
 		}
-		sb.WriteString("\n")
+		lines = append(lines, line)
 	}
-
-	sb.WriteString(")")
-	if meta.StorageType == "COLUMN" || meta.StorageType == "column" {
-		sb.WriteString(" USING COLUMN")
+	if len(primary) > 1 {
+		lines = append(lines, "PRIMARY KEY ("+quoteNames(columnNames(meta, primary))+")")
 	}
-	sb.WriteString(";")
-	return sb.String()
+	for _, idx := range indexes {
+		if columns := positions(meta, idx.Columns); idx.Constraint && len(columns) > 1 && !sameSet(columns, primary) {
+			_, name := catalog.SplitQualified(idx.Name)
+			lines = append(lines, fmt.Sprintf("CONSTRAINT %s UNIQUE (%s)", token.QuoteName(name), quoteNames(idx.Columns)))
+		}
+	}
+	for _, col := range meta.Columns {
+		for _, check := range col.Checks {
+			lines = append(lines, "CONSTRAINT "+token.QuoteName(check.Name)+" CHECK ("+check.Expr+")")
+		}
+	}
+	for _, fk := range meta.ForeignKeys {
+		lines = append(lines, "CONSTRAINT "+token.QuoteName(fkName(meta.Name, fk))+" "+foreignKeyDDL(fk.Columns, fk.RefTable, fk.RefColumns, fk.OnDelete, fk.OnUpdate))
+	}
+	ddl := fmt.Sprintf("CREATE TABLE %s (\n  %s\n)", token.QuoteName(meta.Name), strings.Join(lines, ",\n  "))
+	if strings.EqualFold(meta.StorageType, "column") {
+		ddl += " USING COLUMN"
+	}
+	return ddl + ";"
 }

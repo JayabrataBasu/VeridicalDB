@@ -1,0 +1,19 @@
+# Never send databases, keys or local settings to an image build.
+.git
+.github
+.benchmarks
+build
+clients
+data
+data*/
+certs
+*.key
+*.pem
+*.crt
+*.db
+*.log
+.env*
+server
+veridicaldb
+veridicaldb.yaml
+web

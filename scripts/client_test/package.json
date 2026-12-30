@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "description": "PostgreSQL clients for Node.js that run.sh tries",
+  "dependencies": {
+    "knex": "3.3.0",
+    "pg": "8.23.1",
+    "reflect-metadata": "0.2.2",
+    "sequelize": "6.37.8",
+    "typeorm": "1.1.4"
+  }
+}

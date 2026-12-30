@@ -75,6 +75,7 @@ type ProcedureMeta struct {
 	Language   string          `json:"language"`              // e.g., "plpgsql", "sql"
 	Body       string          `json:"body"`                  // original body text
 	Owner      string          `json:"owner,omitempty"`
+	Strict     bool            `json:"strict,omitempty"` // the result is NULL if an argument is
 	CreatedAt  int64           `json:"created_at"`
 }
 
@@ -113,8 +114,15 @@ func (pc *ProcedureCatalog) find(in map[string]*ProcedureMeta, name string) (*Pr
 	if p, ok := in[Qualify(pc.database, name)]; ok {
 		return p, true
 	}
-	p, ok := in[name]
-	return p, ok && p.Database == ""
+	if p, ok := in[name]; ok && p.Database == "" {
+		return p, true
+	}
+	for _, p := range in {
+		if strings.EqualFold(p.Name, name) && (p.Database == "" || p.Database == pc.database) {
+			return p, true
+		}
+	}
+	return nil, false
 }
 
 // list returns the visible entries, ordered by name.

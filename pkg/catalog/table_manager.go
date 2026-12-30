@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
@@ -36,6 +37,8 @@ type tableManagerState struct {
 	vacuumMu sync.Mutex       // held while a VACUUM runs
 	onScan   func(rows int64) // see MVCCTableManager.SetScanObserver
 	insertMu sync.Map         // storage name -> *sync.Mutex; see MVCCTableManager.LockInserts
+
+	sequences sync.Map // sequenceKey -> *sequence
 }
 
 // NewTableManager creates a TableManager.
@@ -340,7 +343,7 @@ func convertToStorageType(dt DataType) storage.ColumnType {
 		return storage.TypeString
 	case TypeBool:
 		return storage.TypeBool
-	case TypeTimestamp, TypeDate:
+	case TypeTimestamp, TypeTimestampTZ, TypeDate:
 		return storage.TypeInt64
 	case TypeFloat64:
 		return storage.TypeFloat64
@@ -368,7 +371,7 @@ func (tm *TableManager) convertToStorageRow(values []Value) *storage.Row {
 			row.Values[i] = storage.Value{Data: v.Text}
 		case TypeBool:
 			row.Values[i] = storage.Value{Data: v.Bool}
-		case TypeTimestamp:
+		case TypeTimestamp, TypeTimestampTZ:
 			row.Values[i] = storage.Value{Data: v.Timestamp.UnixNano()}
 		case TypeDate:
 			row.Values[i] = storage.Value{Data: v.Date.Unix()}
@@ -395,6 +398,11 @@ func (tm *TableManager) Insert(tableName string, values []Value) (storage.RID, e
 
 	// Check if this is a columnar table
 	if engine, ok := tm.columnarTables[meta.StorageName()]; ok {
+		for i, v := range values {
+			if !v.IsNull && v.Type.IsTimestamp() && !InNanos(v.Timestamp) {
+				return storage.RID{}, sqlstate.Errorf("22008", "column %q of a columnar table cannot store the year %d", meta.Columns[i].Name, v.Timestamp.Year())
+			}
+		}
 		row := tm.convertToStorageRow(values)
 		return engine.Insert(row, nil)
 	}
@@ -456,11 +464,13 @@ func (tm *TableManager) convertFromStorageRow(row *storage.Row, cols []Column) [
 			val.Int32 = v.Data.(int32)
 		case TypeInt64:
 			val.Int64 = v.Data.(int64)
-		case TypeText:
+		case TypeText, TypeUUID, TypeBytes:
 			val.Text = v.Data.(string)
+		case TypeDecimal:
+			val = storedDecimal(v.Data.(string))
 		case TypeBool:
 			val.Bool = v.Data.(bool)
-		case TypeTimestamp:
+		case TypeTimestamp, TypeTimestampTZ:
 			val.Timestamp = time.Unix(0, v.Data.(int64)).UTC()
 		case TypeDate:
 			val.Date = time.Unix(v.Data.(int64), 0).UTC()

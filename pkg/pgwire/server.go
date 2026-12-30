@@ -8,18 +8,19 @@ import (
 	stdbinary "encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/log"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 )
 
@@ -41,11 +42,9 @@ type Server struct {
 	wg      sync.WaitGroup
 	running atomic.Bool
 
-	// Server identification
-	serverVersion string
-
 	// TLS configuration
-	tlsConfig *tls.Config
+	tlsRequired bool
+	tlsConfig   *tls.Config
 
 	// newSession produces a fully-wired session per connection (see
 	// ServerConfig.NewSession).
@@ -82,35 +81,31 @@ type ServerConfig struct {
 	// a bare exec.NewSession(MTM), which has none of those capabilities.
 	NewSession func() *exec.Session
 
-	MTM           *catalog.MVCCTableManager
-	TxnMgr        *txn.Manager
-	ServerVersion string
-	TLSConfig     *tls.Config // TLS configuration (nil = TLS disabled)
+	MTM       *catalog.MVCCTableManager
+	TxnMgr    *txn.Manager
+	TLSConfig *tls.Config // TLS configuration (nil = TLS disabled)
+
+	TLSRequired bool // refuse clients that do not use TLS
 }
 
 // NewServer creates a new PostgreSQL wire protocol server.
 func NewServer(cfg ServerConfig) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	serverVersion := cfg.ServerVersion
-	if serverVersion == "" {
-		serverVersion = "VeridicalDB 0.1.0"
-	}
-
 	return &Server{
-		logger:        cfg.Logger,
-		mtm:           cfg.MTM,
-		txnMgr:        cfg.TxnMgr,
-		conns:         make(map[uint64]*Conn),
-		ctx:           ctx,
-		cancel:        cancel,
-		serverVersion: serverVersion,
-		tlsConfig:     cfg.TLSConfig,
-		newSession:    cfg.NewSession,
-		host:          cfg.Host,
-		maxConns:      cfg.MaxConnections,
-		readTimeout:   cfg.ReadTimeout,
-		writeTimeout:  cfg.WriteTimeout,
+		logger:       cfg.Logger,
+		mtm:          cfg.MTM,
+		txnMgr:       cfg.TxnMgr,
+		conns:        make(map[uint64]*Conn),
+		ctx:          ctx,
+		cancel:       cancel,
+		tlsConfig:    cfg.TLSConfig,
+		tlsRequired:  cfg.TLSRequired,
+		newSession:   cfg.NewSession,
+		host:         cfg.Host,
+		maxConns:     cfg.MaxConnections,
+		readTimeout:  cfg.ReadTimeout,
+		writeTimeout: cfg.WriteTimeout,
 	}
 }
 
@@ -278,8 +273,11 @@ type Conn struct {
 
 	// Session state
 	session    *exec.Session
+	current    atomic.Pointer[exec.Session] // the same, for Close
 	parameters map[string]string
-	txnStatus  byte
+
+	failed     bool // the transaction; it must be rolled back
+	skipToSync bool // after an error in the extended protocol
 
 	// Prepared statements and portals (for extended query protocol)
 	statements map[string]*PreparedStatement
@@ -293,24 +291,6 @@ type Conn struct {
 	closed atomic.Bool
 }
 
-// PreparedStatement holds a parsed statement.
-type PreparedStatement struct {
-	Name      string
-	Query     string
-	ParamOIDs []int32
-}
-
-// Portal holds a bound statement ready for execution.
-type Portal struct {
-	Name      string
-	Statement *PreparedStatement
-	Params    [][]byte
-	Formats   []int16
-	MaxRows   int32
-	Result    *exec.Result
-	RowOffset int
-}
-
 func newConn(id uint64, conn net.Conn, server *Server) *Conn {
 	bufW := bufio.NewWriter(conn)
 	return &Conn{
@@ -322,7 +302,6 @@ func newConn(id uint64, conn net.Conn, server *Server) *Conn {
 		bufW:         bufW,
 		cancelSecret: generateCancelSecret(id),
 		parameters:   make(map[string]string),
-		txnStatus:    TxnStatusIdle,
 		statements:   make(map[string]*PreparedStatement),
 		portals:      make(map[string]*Portal),
 	}
@@ -351,6 +330,90 @@ func (c *Conn) Close() {
 		return
 	}
 	_ = c.conn.Close()
+	if session := c.current.Load(); session != nil {
+		session.Interrupt() // it may be waiting for another transaction
+	}
+}
+
+func (c *Conn) sendReadyForQuery() error {
+	status := TxnStatusIdle
+	switch {
+	case c.failed:
+		status = TxnStatusFailed
+	case c.session.InTransaction():
+		status = TxnStatusInTxn
+	}
+	return c.writer.WriteMessage(MsgReadyForQuery, []byte{status})
+}
+
+func (c *Conn) run() {
+	c.reader.limit = messageLimit
+	c.reader.r = bufio.NewReaderSize(c.reader.r, 32<<10)
+	for !c.closed.Load() {
+		if c.server.readTimeout > 0 {
+			_ = c.conn.SetReadDeadline(time.Time{}) // a client may be idle
+			c.reader.onStart = func() {
+				_ = c.conn.SetReadDeadline(time.Now().Add(c.server.readTimeout))
+			}
+		}
+		msgType, payload, err := c.reader.ReadMessage()
+		if err != nil {
+			if err != io.EOF && !c.closed.Load() {
+				c.server.logger.Error("read message error", "id", c.id, "error", err)
+			}
+			return
+		}
+		if err := c.handleMessage(msgType, payload); err != nil {
+			if !c.closed.Load() {
+				c.server.logger.Info("client is gone", "id", c.id, "error", err)
+			}
+			return
+		}
+	}
+}
+
+// handleMessage returns an error if the client cannot be reached.
+func (c *Conn) handleMessage(msgType byte, payload []byte) error {
+	var err error
+	switch msgType {
+	case MsgQuery:
+		return c.handleQuery(payload)
+	case MsgSync:
+		return c.sync()
+	case MsgTerminate:
+		c.Close()
+		return nil
+	}
+	if c.skipToSync {
+		return nil
+	}
+	switch msgType {
+	case MsgFlush:
+		return c.bufW.Flush()
+	case MsgParse:
+		err = c.handleParse(payload)
+	case MsgBind:
+		err = c.handleBind(payload)
+	case MsgDescribe:
+		err = c.handleDescribe(payload)
+	case MsgExecute:
+		err = c.handleExecute(payload)
+	case MsgClose:
+		err = c.handleClose(payload)
+	case MsgCopyData, MsgCopyDone, MsgCopyFail: // left over from a COPY that was refused
+	case MsgFunctionCall:
+		if err := c.fail(sqlstate.Errorf(sqlstate.FeatureNotSupported, "function calls are not supported")); err != nil {
+			return err
+		}
+		return c.sync()
+	default:
+		err = protocolError("unknown message type %q", msgType)
+	}
+	if err == nil {
+		return nil
+	}
+	c.skipToSync = true
+	return c.fail(err)
 }
 
 // handleStartup processes the initial startup handshake.
@@ -384,11 +447,26 @@ func (c *Conn) handleStartup() error {
 		c.server.cancelConnection(uint64(pid), secret)
 		return io.EOF // Close this connection after processing cancel
 
+	case GSSENCRequestCode:
+		if _, err := c.conn.Write([]byte{'N'}); err != nil {
+			return err
+		}
+		return c.handleStartup()
+
 	case ProtocolVersionNumber:
 		// Normal startup
 		return c.processStartup(payload[4:])
 
 	default:
+		if code>>16 == ProtocolVersionNumber>>16 { // a later minor version
+			buf := NewBuffer()
+			buf.WriteInt32(ProtocolVersionNumber)
+			buf.WriteInt32(0) // options that are not known
+			if err := c.writer.WriteMessage(MsgNegotiateProtocol, buf.Bytes()); err != nil {
+				return err
+			}
+			return c.processStartup(payload[4:])
+		}
 		return fmt.Errorf("unsupported protocol version: %d", code)
 	}
 }
@@ -484,6 +562,14 @@ func (c *Conn) processStartup(params []byte) error {
 		return fmt.Errorf("connection limit of %d reached", c.server.maxConns)
 	}
 
+	if c.server.tlsRequired && !c.tlsActive {
+		if err := c.sendError("FATAL", "28000", "this server only accepts connections that use TLS (sslmode=require)"); err != nil {
+			return err
+		}
+		_ = c.bufW.Flush()
+		return fmt.Errorf("client does not use TLS")
+	}
+
 	// Create SQL session — fully wired if the caller supplied a factory.
 	if c.server.newSession != nil {
 		c.session = c.server.newSession()
@@ -491,34 +577,34 @@ func (c *Conn) processStartup(params []byte) error {
 		c.session = exec.NewSession(c.server.mtm)
 	}
 
+	c.session.BackendID = int32(c.id)
+	c.session.OnNotice = func(severity, message string) {
+		_ = c.sendNotice(MsgNoticeResponse, severity, "00000", message) // a broken connection is noticed later
+	}
+	c.current.Store(c.session)
+
 	if err := c.authenticate(); err != nil {
 		return err
 	}
 
-	// Many clients name some database whether or not the user chose one, so an
-	// unknown name is not an error; a USE statement can follow.
-	if name := c.parameters["database"]; name != "" && c.session.HasDatabaseManager() {
-		if err := c.session.SetCurrentDatabase(name); err != nil {
-			c.server.logger.Info("no database selected", "id", c.id, "reason", err)
-		}
+	if err := c.selectDatabase(); err != nil {
+		return c.refuse(err)
+	}
+	if err := c.applySettings(); err != nil {
+		return c.refuse(err)
 	}
 
 	// Send ParameterStatus messages
 	buf := NewBuffer()
-	serverParams := map[string]string{
-		"server_version":              c.server.serverVersion,
-		"server_encoding":             "UTF8",
-		"client_encoding":             "UTF8",
-		"DateStyle":                   "ISO, MDY",
-		"TimeZone":                    "UTC",
-		"integer_datetimes":           "on",
-		"standard_conforming_strings": "on",
-	}
-
-	for k, v := range serverParams {
+	for _, name := range []string{"server_version", "server_encoding", "client_encoding", "DateStyle", "TimeZone", "integer_datetimes",
+		"IntervalStyle", "standard_conforming_strings", "application_name", "is_superuser", "session_authorization"} {
+		value, err := c.session.Setting(strings.ToLower(name))
+		if err != nil {
+			return err
+		}
 		buf.Reset()
-		buf.WriteString(k)
-		buf.WriteString(v)
+		buf.WriteString(name)
+		buf.WriteString(value)
 		if err := c.writer.WriteMessage(MsgParameterStatus, buf.Bytes()); err != nil {
 			return err
 		}
@@ -538,6 +624,63 @@ func (c *Conn) processStartup(params []byte) error {
 	}
 
 	return c.bufW.Flush()
+}
+
+// refuse sends an error that ends the connection.
+func (c *Conn) refuse(err error) error {
+	if err := c.sendError("FATAL", sqlstate.Of(err), err.Error()); err != nil {
+		return err
+	}
+	_ = c.bufW.Flush()
+	return err
+}
+
+// selectDatabase selects the database that the client names. Clients that are
+// not told of one name "postgres", or the user, and get the default one.
+func (c *Conn) selectDatabase() error {
+	databases := c.session.GetDatabaseManager()
+	if databases == nil {
+		return nil
+	}
+	name := c.parameters["database"]
+	if name != "" && databases.DatabaseExists(name) {
+		return c.session.SetCurrentDatabase(name)
+	}
+	if name != "" && name != "postgres" && name != c.parameters["user"] {
+		return sqlstate.Errorf(sqlstate.UndefinedDatabase, "database %q does not exist", name)
+	}
+	if databases.DatabaseExists("default") {
+		return c.session.SetCurrentDatabase("default")
+	}
+	return nil
+}
+
+// applySettings applies the settings that came with the startup message.
+func (c *Conn) applySettings() error {
+	settings := maps.Clone(c.parameters)
+	for _, name := range []string{"user", "database", "options", "replication"} {
+		delete(settings, name)
+	}
+	// Such as "-c statement_timeout=5000 --search_path=public".
+	words := strings.Fields(strings.ReplaceAll(c.parameters["options"], "-c", " "))
+	for _, word := range words {
+		if name, value, ok := strings.Cut(strings.TrimPrefix(word, "--"), "="); ok {
+			settings[name] = value
+		}
+	}
+	for name, value := range settings {
+		if strings.HasPrefix(name, "_pq_.") {
+			continue
+		}
+		err := c.session.SetSetting(name, value)
+		if strings.EqualFold(name, "timezone") {
+			continue // some drivers send their own; the answer says that it is UTC
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // authenticate performs the PostgreSQL cleartext-password handshake when
@@ -596,625 +739,4 @@ func (c *Conn) sendAuthFailure(message string) error {
 	}
 	_ = c.bufW.Flush()
 	return fmt.Errorf("authentication failed: %s", message)
-}
-
-func (c *Conn) sendReadyForQuery() error {
-	buf := NewBuffer()
-	if err := buf.WriteByte(c.txnStatus); err != nil {
-		return err
-	}
-	return c.writer.WriteMessage(MsgReadyForQuery, buf.Bytes())
-}
-
-func (c *Conn) run() {
-	for !c.closed.Load() {
-		if c.server.readTimeout > 0 {
-			_ = c.conn.SetReadDeadline(time.Time{}) // a client may be idle
-			c.reader.onStart = func() {
-				_ = c.conn.SetReadDeadline(time.Now().Add(c.server.readTimeout))
-			}
-		}
-		msgType, payload, err := c.reader.ReadMessage()
-		if err != nil {
-			if err != io.EOF && !c.closed.Load() {
-				c.server.logger.Error("read message error", "id", c.id, "error", err)
-			}
-			return
-		}
-
-		if err := c.handleMessage(msgType, payload); err != nil {
-			c.server.logger.Error("handle message error", "id", c.id, "type", string(msgType), "error", err)
-			if err2 := c.sendError("ERROR", "XX000", err.Error()); err2 != nil {
-				c.server.logger.Error("sendError failed", "id", c.id, "error", err2)
-			}
-			if err2 := c.sendReadyForQuery(); err2 != nil {
-				c.server.logger.Error("sendReadyForQuery failed", "id", c.id, "error", err2)
-			}
-			if err2 := c.bufW.Flush(); err2 != nil {
-				c.server.logger.Error("bufW.Flush failed", "id", c.id, "error", err2)
-				return // the client is gone
-			}
-		}
-	}
-}
-
-func (c *Conn) handleMessage(msgType byte, payload []byte) error {
-	switch msgType {
-	case MsgQuery:
-		return c.handleQuery(payload)
-	case MsgParse:
-		return c.handleParse(payload)
-	case MsgBind:
-		return c.handleBind(payload)
-	case MsgDescribe:
-		return c.handleDescribe(payload)
-	case MsgExecute:
-		return c.handleExecute(payload)
-	case MsgSync:
-		return c.handleSync()
-	case MsgClose:
-		return c.handleClose(payload)
-	case MsgTerminate:
-		c.Close()
-		return nil
-	case MsgFlush:
-		return c.bufW.Flush()
-	default:
-		return fmt.Errorf("unknown message type: %c (0x%x)", msgType, msgType)
-	}
-}
-
-// handleQuery implements the simple query protocol.
-func (c *Conn) handleQuery(payload []byte) error {
-	query, _ := ReadCString(payload)
-	statements := parse.Split(query)
-	if len(statements) == 0 {
-		if err := c.writer.WriteMessage(MsgEmptyQueryResponse, nil); err != nil {
-			return err
-		}
-	}
-	// Each statement is its own transaction unless the client begins one. The
-	// first error ends the message.
-	for _, statement := range statements {
-		result, err := c.session.ExecuteSQL(statement)
-		if err != nil {
-			if err := c.sendError("ERROR", "42000", err.Error()); err != nil {
-				return err
-			}
-			break
-		}
-		if _, _, err := c.sendResult(result, statement, 0, 0); err != nil {
-			return err
-		}
-	}
-	if err := c.sendReadyForQuery(); err != nil {
-		return err
-	}
-	return c.bufW.Flush()
-}
-
-func (c *Conn) sendResult(result *exec.Result, query string, maxRows int32, rowOffset int) (bool, int, error) {
-	if result == nil {
-		return false, 0, c.sendCommandComplete("", 0)
-	}
-
-	// If there are columns, send RowDescription and DataRows
-	if len(result.Columns) > 0 {
-		if err := c.sendRowDescription(result.Columns); err != nil {
-			return false, 0, err
-		}
-
-		count := 0
-		for i := rowOffset; i < len(result.Rows); i++ {
-			row := result.Rows[i]
-			if maxRows > 0 && int32(count) >= maxRows {
-				// If we reached the limit, send PortalSuspended instead of CommandComplete
-				return true, count, c.writer.WriteMessage(MsgPortalSuspended, nil)
-			}
-			if err := c.sendDataRow(row); err != nil {
-				return false, count, err
-			}
-			count++
-		}
-
-		return false, count, c.sendCommandComplete("SELECT", len(result.Rows))
-	}
-
-	// For commands without results
-	tag := result.Message
-	if tag == "" {
-		tag = "OK"
-	}
-	return false, 0, c.sendCommandComplete(tag, result.RowsAffected)
-}
-
-func (c *Conn) sendRowDescription(columns []string) error {
-	buf := NewBuffer()
-	buf.WriteInt16(int16(len(columns)))
-
-	for _, col := range columns {
-		buf.WriteString(col)    // column name
-		buf.WriteInt32(0)       // table OID (0 = not from a table)
-		buf.WriteInt16(0)       // column attribute number
-		buf.WriteInt32(OIDText) // data type OID
-		buf.WriteInt16(-1)      // data type size (-1 = variable)
-		buf.WriteInt32(-1)      // type modifier
-		buf.WriteInt16(0)       // format code (0 = text)
-	}
-
-	return c.writer.WriteMessage(MsgRowDescription, buf.Bytes())
-}
-
-func (c *Conn) sendDataRow(row []catalog.Value) error {
-	buf := NewBuffer()
-	buf.WriteInt16(int16(len(row)))
-
-	for _, val := range row {
-		if val.IsNull {
-			buf.WriteInt32(-1) // NULL
-		} else {
-			text := val.String()
-			buf.WriteInt32(int32(len(text)))
-			buf.WriteBytes([]byte(text))
-		}
-	}
-
-	return c.writer.WriteMessage(MsgDataRow, buf.Bytes())
-}
-
-func (c *Conn) sendCommandComplete(command string, rowCount int) error {
-	var tag string
-	switch command {
-	case "SELECT":
-		tag = fmt.Sprintf("SELECT %d", rowCount)
-	case "INSERT":
-		tag = fmt.Sprintf("INSERT 0 %d", rowCount)
-	case "UPDATE":
-		tag = fmt.Sprintf("UPDATE %d", rowCount)
-	case "DELETE":
-		tag = fmt.Sprintf("DELETE %d", rowCount)
-	case "CREATE TABLE":
-		tag = "CREATE TABLE"
-	case "DROP TABLE":
-		tag = "DROP TABLE"
-	case "CREATE INDEX":
-		tag = "CREATE INDEX"
-	case "DROP INDEX":
-		tag = "DROP INDEX"
-	case "BEGIN":
-		tag = "BEGIN"
-	case "COMMIT":
-		tag = "COMMIT"
-	case "ROLLBACK":
-		tag = "ROLLBACK"
-	default:
-		tag = command
-	}
-
-	buf := NewBuffer()
-	buf.WriteString(tag)
-	return c.writer.WriteMessage(MsgCommandComplete, buf.Bytes())
-}
-
-func (c *Conn) sendError(severity, code, message string) error {
-	buf := NewBuffer()
-	if err := buf.WriteByte(FieldSeverity); err != nil {
-		return err
-	}
-	buf.WriteString(severity)
-	if err := buf.WriteByte(FieldSQLStateCode); err != nil {
-		return err
-	}
-	buf.WriteString(code)
-	if err := buf.WriteByte(FieldMessage); err != nil {
-		return err
-	}
-	buf.WriteString(message)
-	if err := buf.WriteByte(0); err != nil { // terminator
-		return err
-	}
-
-	return c.writer.WriteMessage(MsgErrorResponse, buf.Bytes())
-}
-
-// Extended Query Protocol handlers
-
-func (c *Conn) handleParse(payload []byte) error {
-	if len(payload) < 1 {
-		return fmt.Errorf("parse message payload too short")
-	}
-
-	offset := 0
-
-	// Statement name
-	name, n := ReadCString(payload[offset:])
-	offset += n
-
-	// Query string
-	query, n := ReadCString(payload[offset:])
-	offset += n
-
-	if offset+2 > len(payload) {
-		return fmt.Errorf("invalid parse payload: missing parameter count")
-	}
-
-	// Number of parameter types
-	numParams := ReadInt16(payload[offset:])
-	offset += 2
-	if numParams < 0 {
-		return fmt.Errorf("invalid parse payload: negative parameter count")
-	}
-	if offset+int(numParams)*4 > len(payload) {
-		return fmt.Errorf("invalid parse payload: truncated parameter OIDs")
-	}
-
-	paramOIDs := make([]int32, numParams)
-	for i := int16(0); i < numParams; i++ {
-		paramOIDs[i] = ReadInt32(payload[offset:])
-		offset += 4
-	}
-
-	// Store prepared statement
-	c.statements[name] = &PreparedStatement{
-		Name:      name,
-		Query:     query,
-		ParamOIDs: paramOIDs,
-	}
-
-	return c.writer.WriteMessage(MsgParseComplete, nil)
-}
-
-func (c *Conn) handleBind(payload []byte) error {
-	if len(payload) < 1 {
-		return fmt.Errorf("bind message payload too short")
-	}
-
-	offset := 0
-
-	// Portal name
-	portalName, n := ReadCString(payload[offset:])
-	offset += n
-
-	// Statement name
-	stmtName, n := ReadCString(payload[offset:])
-	offset += n
-
-	stmt, ok := c.statements[stmtName]
-	if !ok {
-		return fmt.Errorf("prepared statement %q not found", stmtName)
-	}
-
-	if offset+2 > len(payload) {
-		return fmt.Errorf("invalid bind payload: missing parameter format count")
-	}
-
-	// Number of parameter format codes
-	numFormats := ReadInt16(payload[offset:])
-	offset += 2
-	if numFormats < 0 {
-		return fmt.Errorf("invalid bind payload: negative parameter format count")
-	}
-	if offset+int(numFormats)*2 > len(payload) {
-		return fmt.Errorf("invalid bind payload: truncated parameter formats")
-	}
-
-	formats := make([]int16, numFormats)
-	for i := int16(0); i < numFormats; i++ {
-		formats[i] = ReadInt16(payload[offset:])
-		offset += 2
-	}
-
-	if offset+2 > len(payload) {
-		return fmt.Errorf("invalid bind payload: missing parameter value count")
-	}
-
-	// Number of parameter values
-	numValues := ReadInt16(payload[offset:])
-	offset += 2
-	if numValues < 0 {
-		return fmt.Errorf("invalid bind payload: negative parameter value count")
-	}
-
-	if len(stmt.ParamOIDs) > 0 && int(numValues) != len(stmt.ParamOIDs) {
-		return fmt.Errorf("bind parameter count mismatch: statement expects %d, got %d", len(stmt.ParamOIDs), numValues)
-	}
-
-	params := make([][]byte, numValues)
-	for i := int16(0); i < numValues; i++ {
-		if offset+4 > len(payload) {
-			return fmt.Errorf("invalid bind payload: truncated parameter length")
-		}
-		length := ReadInt32(payload[offset:])
-		offset += 4
-		if length == -1 {
-			params[i] = nil // NULL
-		} else {
-			if length < 0 {
-				return fmt.Errorf("invalid bind payload: negative parameter length")
-			}
-			if offset+int(length) > len(payload) {
-				return fmt.Errorf("invalid bind payload: truncated parameter value")
-			}
-			params[i] = make([]byte, length)
-			copy(params[i], payload[offset:offset+int(length)])
-			offset += int(length)
-		}
-	}
-
-	if offset+2 > len(payload) {
-		return fmt.Errorf("invalid bind payload: missing result format count")
-	}
-
-	// Number of result format codes (currently ignored by server response path)
-	numResultFormats := ReadInt16(payload[offset:])
-	offset += 2
-	if numResultFormats < 0 {
-		return fmt.Errorf("invalid bind payload: negative result format count")
-	}
-	if offset+int(numResultFormats)*2 > len(payload) {
-		return fmt.Errorf("invalid bind payload: truncated result formats")
-	}
-	// Consume result formats for completeness.
-	offset += int(numResultFormats) * 2
-	if offset != len(payload) {
-		return fmt.Errorf("invalid bind payload: trailing bytes")
-	}
-
-	// Resolve actual parameter format per value:
-	// - 0 formats => all text (0)
-	// - 1 format => applies to all values
-	// - N formats => one per value
-	resolvedFormats := make([]int16, numValues)
-	switch {
-	case len(formats) == 0:
-		for i := range resolvedFormats {
-			resolvedFormats[i] = 0
-		}
-	case len(formats) == 1:
-		for i := range resolvedFormats {
-			resolvedFormats[i] = formats[0]
-		}
-	case len(formats) == int(numValues):
-		copy(resolvedFormats, formats)
-	default:
-		return fmt.Errorf("bind parameter format count mismatch: got %d formats for %d values", len(formats), numValues)
-	}
-
-	for _, f := range resolvedFormats {
-		if f != 0 && f != 1 {
-			return fmt.Errorf("unsupported parameter format code: %d", f)
-		}
-	}
-
-	c.portals[portalName] = &Portal{
-		Name:      portalName,
-		Statement: stmt,
-		Params:    params,
-		Formats:   resolvedFormats,
-	}
-
-	return c.writer.WriteMessage(MsgBindComplete, nil)
-}
-
-func (c *Conn) handleDescribe(payload []byte) error {
-	if len(payload) < 2 {
-		return fmt.Errorf("describe message payload too short")
-	}
-
-	descType := payload[0]
-	name, _ := ReadCString(payload[1:])
-
-	switch descType {
-	case 'S': // Statement
-		stmt, ok := c.statements[name]
-		if !ok {
-			return fmt.Errorf("statement %q not found", name)
-		}
-
-		// Send ParameterDescription
-		buf := NewBuffer()
-		buf.WriteInt16(int16(len(stmt.ParamOIDs)))
-		for _, oid := range stmt.ParamOIDs {
-			buf.WriteInt32(oid)
-		}
-		if err := c.writer.WriteMessage(MsgParameterDesc, buf.Bytes()); err != nil {
-			return err
-		}
-
-		return c.sendDescribeResult(stmt.Query)
-
-	case 'P': // Portal
-		_, ok := c.portals[name]
-		if !ok {
-			return fmt.Errorf("portal %q not found", name)
-		}
-		return c.sendDescribeResult(c.portals[name].Statement.Query)
-
-	default:
-		return fmt.Errorf("unknown describe type: %c", descType)
-	}
-}
-
-func (c *Conn) sendDescribeResult(query string) error {
-	cols, hasRows := describeResultColumns(query)
-	if !hasRows {
-		return c.writer.WriteMessage(MsgNoData, nil)
-	}
-	if len(cols) == 0 {
-		cols = []string{"?column?"}
-	}
-	return c.sendRowDescription(cols)
-}
-
-func describeResultColumns(query string) ([]string, bool) {
-	parser := parse.NewParser(query)
-	stmt, err := parser.Parse()
-	if err != nil {
-		return nil, false
-	}
-
-	sel, ok := stmt.(*ast.SelectStmt)
-	if !ok {
-		return nil, false
-	}
-
-	cols := make([]string, 0, len(sel.Columns))
-	for _, col := range sel.Columns {
-		switch {
-		case col.Alias != "":
-			cols = append(cols, col.Alias)
-		case col.Star:
-			cols = append(cols, "*")
-		case col.Name != "":
-			cols = append(cols, col.Name)
-		case col.Aggregate != nil && col.Aggregate.Function != "":
-			cols = append(cols, col.Aggregate.Function)
-		default:
-			cols = append(cols, "?column?")
-		}
-	}
-
-	return cols, true
-}
-
-func (c *Conn) decodeParam(data []byte, oid int32, format int16) (catalog.Value, error) {
-	if data == nil {
-		return catalog.Null(catalog.TypeUnknown), nil
-	}
-
-	if format == 1 {
-		return catalog.Value{}, fmt.Errorf("binary parameter format is not supported")
-	}
-
-	s := string(data)
-	switch oid {
-	case OIDInt4, OIDInt2:
-		v, err := strconv.ParseInt(s, 10, 32)
-		if err != nil {
-			return catalog.Value{}, fmt.Errorf("invalid int value %q: %w", s, err)
-		}
-		return catalog.NewInt32(int32(v)), nil
-	case OIDInt8:
-		v, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return catalog.Value{}, fmt.Errorf("invalid bigint value %q: %w", s, err)
-		}
-		return catalog.NewInt64(v), nil
-	case OIDFloat4, OIDFloat8:
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return catalog.Value{}, fmt.Errorf("invalid float value %q: %w", s, err)
-		}
-		return catalog.NewFloat64(v), nil
-	case OIDBool:
-		if s != "t" && s != "true" && s != "1" && s != "f" && s != "false" && s != "0" {
-			return catalog.Value{}, fmt.Errorf("invalid bool value %q", s)
-		}
-		return catalog.NewBool(s == "t" || s == "true" || s == "1"), nil
-	case OIDText, OIDVarchar:
-		return catalog.NewText(s), nil
-	default:
-		// Fallback to text
-		return catalog.NewText(s), nil
-	}
-}
-
-func (c *Conn) handleExecute(payload []byte) error {
-	if len(payload) < 1 {
-		return fmt.Errorf("execute message payload too short")
-	}
-
-	portalName, n := ReadCString(payload)
-	if n+4 > len(payload) {
-		return fmt.Errorf("invalid execute payload: missing maxRows")
-	}
-	maxRows := ReadInt32(payload[n:])
-
-	portal, ok := c.portals[portalName]
-	if !ok {
-		return fmt.Errorf("portal %q not found", portalName)
-	}
-
-	// Decode parameters
-	params := make([]catalog.Value, len(portal.Params))
-	for i, p := range portal.Params {
-		oid := int32(OIDUnknown)
-		if i < len(portal.Statement.ParamOIDs) {
-			oid = portal.Statement.ParamOIDs[i]
-		}
-		format := int16(0)
-		if i < len(portal.Formats) {
-			format = portal.Formats[i]
-		}
-		val, err := c.decodeParam(p, oid, format)
-		if err != nil {
-			return c.sendError("ERROR", "22P02", err.Error())
-		}
-		params[i] = val
-	}
-
-	// Execute and cache portal result only once; subsequent Execute calls continue from RowOffset.
-	if portal.Result == nil {
-		// Parse the query
-		parser := parse.NewParser(portal.Statement.Query)
-		stmt, err := parser.Parse()
-		if err != nil {
-			return c.sendError("ERROR", "42601", err.Error())
-		}
-
-		// Substitute parameters into the AST
-		newStmt, err := exec.SubstituteParams(stmt, params)
-		if err != nil {
-			return c.sendError("ERROR", "42000", err.Error())
-		}
-
-		// Execute the substituted statement
-		result, err := c.session.Execute(newStmt)
-		if err != nil {
-			return c.sendError("ERROR", "42000", err.Error())
-		}
-		portal.Result = result
-		portal.RowOffset = 0
-	}
-
-	suspended, emitted, err := c.sendResult(portal.Result, portal.Statement.Query, maxRows, portal.RowOffset)
-	if err != nil {
-		return err
-	}
-	portal.RowOffset += emitted
-
-	if !suspended {
-		// Completed full portal consumption; reset cached result so a subsequent Execute starts fresh.
-		portal.Result = nil
-		portal.RowOffset = 0
-	}
-
-	return nil
-}
-
-func (c *Conn) handleSync() error {
-	if err := c.sendReadyForQuery(); err != nil {
-		return err
-	}
-	return c.bufW.Flush()
-}
-
-func (c *Conn) handleClose(payload []byte) error {
-	if len(payload) < 2 {
-		return fmt.Errorf("close message payload too short")
-	}
-
-	closeType := payload[0]
-	name, _ := ReadCString(payload[1:])
-
-	switch closeType {
-	case 'S': // Statement
-		delete(c.statements, name)
-	case 'P': // Portal
-		delete(c.portals, name)
-	default:
-		return fmt.Errorf("unknown close type: %c", closeType)
-	}
-
-	return c.writer.WriteMessage(MsgCloseComplete, nil)
 }

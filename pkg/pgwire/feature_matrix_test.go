@@ -128,7 +128,7 @@ func startupAuthAndDrainReady(conn net.Conn, username, password string) ([]backe
 	startupBuf.WriteByte(0)
 	startupBuf.WriteString("database")
 	startupBuf.WriteByte(0)
-	startupBuf.WriteString("test")
+	startupBuf.WriteString("postgres")
 	startupBuf.WriteByte(0)
 	startupBuf.WriteByte(0)
 

@@ -48,6 +48,14 @@ type WAL struct {
 
 	// segmentSize is the maximum size of a WAL segment file
 	segmentSize int64
+
+	// syncing is set while Flush syncs the file without holding mu. Then synced
+	// is signalled.
+	syncing bool
+	synced  *sync.Cond
+
+	// sync writes a file through to the disk. Tests replace it.
+	sync func(*os.File) error
 }
 
 // Config contains WAL configuration options.
@@ -145,6 +153,7 @@ func Open(arg interface{}) (*WAL, error) {
 	}
 
 	w := &WAL{
+		sync:        (*os.File).Sync,
 		dataDir:     config.DataDir,
 		file:        file,
 		segmentSize: config.SegmentSize,
@@ -192,6 +201,7 @@ func Open(arg interface{}) (*WAL, error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("seek wal file: %w", err)
 	}
+	w.synced = sync.NewCond(&w.mu)
 
 	return w, nil
 }
@@ -247,27 +257,68 @@ func (w *WAL) AppendAndFlush(record *Record) (LSN, error) {
 	return lsn, nil
 }
 
-// Flush writes buffered records to disk and fsyncs.
+// Flush writes buffered records to disk and fsyncs. Callers that come while a
+// sync is running wait for it, and then one of them syncs for all, so that
+// transactions committing at the same time share an fsync.
 func (w *WAL) Flush() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed {
-		return ErrWALClosed
+	target := w.currentLSN
+	for {
+		switch {
+		case w.closed:
+			return ErrWALClosed
+		case w.flushedLSN >= target:
+			return nil // even if a later sync failed
+		case w.err != nil:
+			return w.err
+		}
+		if !w.syncing {
+			break
+		}
+		w.synced.Wait()
 	}
-
 	if err := w.writeBuffer(); err != nil {
 		return err
 	}
-	if w.flushedLSN == w.currentLSN {
-		return nil
+
+	// Others can append meanwhile. Those records are not covered by this sync.
+	end, file := w.currentLSN, w.file
+	w.syncing = true
+	w.mu.Unlock()
+	err := w.sync(file)
+	w.mu.Lock()
+	w.syncing = false
+	w.synced.Broadcast()
+	return w.finishSync(end, err)
+}
+
+// flushLocked is Flush for a caller that holds the lock and must keep it, once
+// lockIdle has made sure that no sync is running.
+func (w *WAL) flushLocked() error {
+	if err := w.writeBuffer(); err != nil || w.flushedLSN == w.currentLSN {
+		return err
 	}
-	if err := w.file.Sync(); err != nil {
+	return w.finishSync(w.currentLSN, w.sync(w.file))
+}
+
+func (w *WAL) finishSync(end LSN, err error) error {
+	if err != nil {
 		w.err = fmt.Errorf("sync wal, restart to recover: %w", err)
 		return w.err
 	}
-	w.flushedLSN = w.currentLSN
+	w.flushedLSN = end
 	return nil
+}
+
+// lockIdle takes the lock when no sync is running, so that the file can be
+// replaced or closed.
+func (w *WAL) lockIdle() {
+	w.mu.Lock()
+	for w.syncing {
+		w.synced.Wait()
+	}
 }
 
 // writeBuffer writes the buffered records to the file, without an fsync. After
@@ -319,7 +370,7 @@ func (w *WAL) LastCheckpointLSN() LSN {
 
 // Close flushes any pending data and closes the WAL file.
 func (w *WAL) Close() error {
-	w.mu.Lock()
+	w.lockIdle()
 	defer w.mu.Unlock()
 
 	if w.closed {
@@ -553,7 +604,7 @@ func (w *WAL) RepairTail() (int64, error) {
 		return 0, fmt.Errorf("wal is corrupt at LSN %d, before intact records: %w", it.LSN(), readErr)
 	}
 
-	w.mu.Lock()
+	w.lockIdle()
 	defer w.mu.Unlock()
 	if w.closed {
 		return 0, ErrWALClosed
@@ -594,14 +645,15 @@ func containsRecord(b []byte) bool {
 // The remaining records are copied to a new file that replaces the old one, so
 // a crash leaves one or the other. A process reading the old file can go on.
 func (w *WAL) Truncate(beforeLSN LSN) error {
-	if err := w.Flush(); err != nil {
-		return err
-	}
-	w.mu.Lock()
+	w.lockIdle()
 	defer w.mu.Unlock()
 
 	if w.closed {
 		return ErrWALClosed
+	}
+	// Everything in the file must be copied, so nothing may be added from here.
+	if err := w.flushLocked(); err != nil {
+		return err
 	}
 	if beforeLSN <= w.base {
 		return nil

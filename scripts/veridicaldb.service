@@ -1,0 +1,34 @@
+# systemd unit for VeridicalDB. To install:
+#
+#   sudo install -m 755 veridicaldb /usr/local/bin/
+#   sudo install -m 644 veridicaldb.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now veridicaldb
+#   sudo journalctl -u veridicaldb | grep password     # of the user admin
+#
+# Settings are read from /etc/veridicaldb/veridicaldb.yaml if it exists (see
+# config.example.yaml). The data is in /var/lib/veridicaldb.
+
+[Unit]
+Description=VeridicalDB database server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/veridicaldb --serve --init
+WorkingDirectory=-/etc/veridicaldb
+Environment=VERIDICAL_STORAGE_DATA_DIR=/var/lib/veridicaldb
+DynamicUser=yes
+StateDirectory=veridicaldb
+StateDirectoryMode=0700
+Restart=on-failure
+# Closing writes everything to disk; give it time.
+TimeoutStopSec=120
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

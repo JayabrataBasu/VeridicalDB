@@ -1,121 +1,182 @@
 # VeridicalDB — Operations & Administration Guide
 
-This document contains advanced operational guidance for running and managing VeridicalDB in production environments, including TLS configuration, backup & point-in-time recovery (PITR), WAL archiving, restore procedures, and security best practices.
+How to run VeridicalDB as a server: as a service, with users and TLS, with backups, and
+what to do when something goes wrong. Settings are explained in `config.example.yaml`.
+
+- [Running it as a service](#running-it-as-a-service)
+- [Users](#users)
+- [TLS](#tls)
+- [Upgrading](#upgrading)
+- [Loading and moving data](#loading-and-moving-data)
+- [Backup and point-in-time recovery](#-backup-and-point-in-time-recovery-pitr)
+- [Monitoring](#monitoring-and-metrics)
+- [Troubleshooting](#-troubleshooting--maintenance)
 
 ---
 
-## 🔐 TLS/SSL Configuration
+## Running it as a service
 
-VeridicalDB supports TLS encryption for secure client connections using the PostgreSQL wire protocol (pgwire). This protects your data in transit and is recommended for production deployments.
-
-### Generating Self-Signed Certificates (Development)
-
-For development and testing, you can generate self-signed certificates:
+**Linux with systemd**: `scripts/veridicaldb.service`, which the Linux packages contain
+too, runs the server as a user of its own with the data in `/var/lib/veridicaldb`:
 
 ```bash
-# Create a certificate directory
-mkdir -p certs
-cd certs
-
-# Generate a private key
-openssl genrsa -out server.key 2048
-
-# Generate a self-signed certificate (valid for 365 days)
-openssl req -new -x509 -key server.key -out server.crt -days 365 \
-  -subj "/CN=localhost/O=VeridicalDB"
-
-# Set proper permissions
-chmod 600 server.key
-chmod 644 server.crt
+sudo install -m 755 veridicaldb /usr/local/bin/
+sudo install -m 644 veridicaldb.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now veridicaldb
+sudo journalctl -u veridicaldb | grep password     # of the user admin
 ```
 
-### Configuring TLS in VeridicalDB
+Settings go in `/etc/veridicaldb/veridicaldb.yaml`.
 
-Add the following to your `config.yaml`:
+**Docker**: see the README. The container runs as user 65532; a directory of the host
+that you mount at `/data` must belong to it. Port 8081 serves metrics and also
+`/debug/pprof`: do not publish it. Give the server time to stop, for example with
+`docker stop -t 120`.
+
+**Anything else**: run `veridicaldb --serve --init`. `--init` creates the database if
+the data directory is missing or empty, and does nothing otherwise. The server stops
+cleanly on SIGTERM or Ctrl+C. If it is killed instead, nothing that was committed is
+lost, but the next start takes longer, as it replays the log and rebuilds the indexes.
+
+The password of `admin` is shown once, when the database is created, so it can end up in
+the log of the service. Change it afterwards. `VERIDICALDB_DEFAULT_ADMIN_PASSWORD` sets
+it in advance.
+
+The data directory must be on a local disk, and is only readable by the user that runs
+the server. Only one process can use it.
+
+---
+
+## Users
+
+`admin` is a superuser. Give each application its own user, which may only do what it was
+granted or what concerns its own tables:
+
+```sql
+CREATE USER app WITH PASSWORD 'change-me';
+GRANT SELECT, INSERT, UPDATE, DELETE ON items, orders TO app;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO app;   -- those that exist now
+REVOKE ALL ON orders FROM app;
+ALTER USER app WITH PASSWORD 'a-new-one';
+DROP USER app;
+```
+
+- Privileges are per table: `SELECT`, `INSERT`, `UPDATE` and `DELETE`. `GRANT` names
+  tables of the current database.
+- `setval` and `ALTER SEQUENCE` need the owner of the sequence or a superuser; everyone can
+  take values from it.
+- Every user can connect to every database, see the names of its tables, and create
+  tables. Creating databases, users, functions and procedures needs a superuser.
+- To read a view one needs `SELECT` on the tables behind it.
+- Who can read the data directory can read everything: the shell and the terminal UI ask
+  for no password.
+
+**A forgotten password**: stop the server, and set a new one in the shell, in the
+directory with `veridicaldb.yaml` and as the user that runs the server:
+
+```bash
+echo "ALTER USER admin WITH PASSWORD 'a-new-one';" | veridicaldb
+```
+
+---
+
+## TLS
+
+Passwords are sent to the server as they are. Before you let other machines connect
+(`server.host: 0.0.0.0`), turn on TLS and require it.
+
+Create a certificate authority and a certificate for the server. Replace
+`db.example.com` with the name that clients connect to; drivers check it against
+`subjectAltName`:
+
+```bash
+openssl req -x509 -newkey rsa:4096 -nodes -keyout ca.key -out ca.crt -days 3650 \
+  -subj "/CN=My database CA"
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr \
+  -subj "/CN=db.example.com"
+printf "subjectAltName=DNS:db.example.com" > san.txt
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 365 -extfile san.txt
+chmod 600 ca.key server.key
+```
+
+Keep `ca.key` away from the server. In `veridicaldb.yaml`:
 
 ```yaml
 pgwire:
   tls:
     enabled: true
-    cert_file: "./certs/server.crt"
-    key_file: "./certs/server.key"
-    # Optional: for client certificate authentication (mTLS)
-    # ca_file: "./certs/ca.crt"
-    # client_auth: "require_and_verify"
-    min_version: "1.2"
+    required: true
+    cert_file: /etc/veridicaldb/server.crt
+    key_file: /etc/veridicaldb/server.key
 ```
 
-### Client Connection Examples
+Without `required: true` clients may still connect without TLS, and send their password
+in the clear. The server reads the files when it starts, so restart it after renewing the
+certificate.
 
-**psql with TLS:**
+Give `ca.crt` to the clients, so that they can tell your server from another one:
 
 ```bash
-# Basic TLS (server verification disabled)
-psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=require"
-
-# TLS with server certificate verification
-psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=verify-full sslrootcert=./certs/ca.crt"
-
-# mTLS (mutual TLS with client certificate)
-psql "host=localhost port=5432 user=myuser dbname=mydb sslmode=verify-full \
-  sslrootcert=./certs/ca.crt \
-  sslcert=./certs/client.crt \
-  sslkey=./certs/client.key"
+psql "host=db.example.com user=app dbname=shop sslmode=verify-full sslrootcert=ca.crt"
 ```
 
-**Connection string SSL modes:**
+`sslmode=require` encrypts too, but accepts any server.
 
-- `disable` - No SSL
-- `allow` - Try non-SSL, then SSL
-- `prefer` - Try SSL, then non-SSL (default for most clients)
-- `require` - Require SSL, skip server verification
-- `verify-ca` - Require SSL and verify server cert is signed by trusted CA
-- `verify-full` - Require SSL, verify cert and hostname match
+**Client certificates** can be asked for in addition to the password. Set
+`ca_file: ca.crt` and `client_auth`:
 
-### Client Authentication Policies
+| `client_auth` | Meaning |
+| --- | --- |
+| `none` | Do not ask for one (default) |
+| `request` | Ask, but accept clients without one |
+| `require` | Refuse clients without one, but do not check who signed it |
+| `verify` | Check it if there is one |
+| `require_and_verify` | Refuse clients without one that the CA in `ca_file` has signed |
 
-The `client_auth` setting controls client certificate requirements:
+`require` and `require_and_verify` imply `required: true`. The name in a client
+certificate is not compared with the user name.
 
-| Value | Description |
-| ------- | ------------- |
-| `none` | Don't request client certificate (default) |
-| `request` | Request client cert but don't require it |
-| `require` | Require client cert but don't verify against CA |
-| `verify` | Request and verify client cert if provided |
-| `require_and_verify` | Require and verify client cert (full mTLS) |
+---
 
-### Generating Certificates for mTLS (Production)
+## Upgrading
 
-For production mTLS deployments:
+1. Read `CHANGELOG.md`.
+2. Stop the server.
+3. Copy the data directory, or make a backup.
+4. Replace the program and start the server.
+
+Older versions may not be able to read a data directory that a newer one has opened: to
+go back, use the copy.
+
+---
+
+## Loading and moving data
+
+From a CSV file, in `psql`:
+
+```sql
+\copy items (name, price) FROM 'items.csv' WITH (FORMAT csv, HEADER)
+\copy items TO 'items.csv' WITH (FORMAT csv, HEADER)
+```
+
+`COPY` is much faster than single `INSERT`s, and loads all rows or none. It cannot read
+files of the server.
+
+From PostgreSQL: write the database as SQL and load it into a new one.
 
 ```bash
-# 1. Create a CA (Certificate Authority)
-openssl genrsa -out ca.key 4096
-openssl req -new -x509 -key ca.key -out ca.crt -days 3650 \
-  -subj "/CN=VeridicalDB CA/O=YourOrganization"
-
-# 2. Generate server certificate
-openssl genrsa -out server.key 2048
-openssl req -new -key server.key -out server.csr \
-  -subj "/CN=your-server-hostname/O=YourOrganization"
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
-  -CAcreateserial -out server.crt -days 365
-
-# 3. Generate client certificate
-openssl genrsa -out client.key 2048
-openssl req -new -key client.key -out client.csr \
-  -subj "/CN=client-name/O=YourOrganization"
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key \
-  -CAcreateserial -out client.crt -days 365
+pg_dump --no-owner --no-privileges --no-comments olddb > dump.sql
+psql -h localhost -U admin -d shop -v ON_ERROR_STOP=1 -f dump.sql
 ```
 
-### Security Best Practices
+It stops at the first thing that VeridicalDB does not have, see "What is missing" in the
+README; change the file or leave that table out. Then drop the database and start again,
+since tables that were created stay.
 
-1. **Use TLS 1.2 or higher** - Set `min_version: "1.2"` (default)
-2. **Protect private keys** - Use `chmod 600` on key files
-3. **Rotate certificates** - Plan for certificate renewal before expiry
-4. **Use proper hostnames** - Ensure certificates include the correct CN/SAN
-5. **Consider mTLS** - For high-security environments, require client certificates
+The opposite, running `pg_dump` against VeridicalDB, does not work. Copy the tables one
+by one with `\copy`.
 
 ---
 
@@ -204,7 +265,8 @@ veridicaldb restore /backups/backup_YYYYMMDD_HHMMSS.tar.gz /data/restored \
 Restore refuses, rather than producing a wrong database, if the target is before
 the end of the backup or an LSN beyond the archive, if part of the archive is
 missing, or if a table was created, dropped or altered on the way. **Take a new
-backup after changing the schema.** Archive a restored database to a different
+backup after changing the schema.** Sequences that belong to no column continue from where
+they were at the time of the backup. Archive a restored database to a different
 `backup.archive_dir`: its history is no longer that of the original.
 
 Operational tips:
@@ -284,26 +346,22 @@ fmt.Println(archiver.GenerateArchiveCommand())
 fmt.Println(archiver.GenerateRestoreCommand())
 ```
 
-### Monitoring and Metrics
+---
 
-`pkg/backup/metrics.go` can generate these in Prometheus text format, but **nothing currently feeds it into the live `/metrics` endpoint** — no code path calls `observability.SystemCatalog.AddMetricsProvider` with a `backup.Metrics` instance, so none of the metrics below are actually exposed by a running `--serve` process yet. Treat this list as the intended metric surface, not current behavior, until that wiring exists.
+## Monitoring and Metrics
 
-**Key metrics (not yet exposed over HTTP):**
+The server answers HTTP on `server.observability_port`, 8081 by default, at the address
+`server.host`. There is no password, and `/debug/pprof` shows internals: keep the port
+from other machines with a firewall.
 
-- `veridicaldb_backup_last_timestamp_seconds` - Unix timestamp of last backup
-- `veridicaldb_backup_duration_seconds` - Duration of last backup
-- `veridicaldb_backup_size_bytes` - Size of last backup
-- `veridicaldb_archive_lsn` - LSN of last archived WAL
-- `veridicaldb_archive_lag_seconds` - Estimated archive lag
-- `veridicaldb_backup_errors_total` - Total backup errors
-- `veridicaldb_verify_success` - Last verification success (1=success, 0=failure)
+| Path | |
+| --- | --- |
+| `/health`, `/live`, `/ready` | For load balancers and orchestrators |
+| `/metrics` | Queries, transactions, rows and more, for Prometheus |
+| `/debug/pprof/` | Profiles of the Go runtime |
 
-**Recommended alerts:**
-
-- Alert if `veridicaldb_backup_last_timestamp_seconds` is older than 25 hours (missed daily backup)
-- Alert if `veridicaldb_archive_lag_seconds` > 300 (archive falling behind)
-- Alert if `veridicaldb_backup_errors_total` increases
-- Alert if `veridicaldb_verify_success` == 0
+Backups and vacuum are not in the metrics: check the exit status of the commands that you
+schedule.
 
 ---
 
@@ -311,7 +369,7 @@ fmt.Println(archiver.GenerateRestoreCommand())
 
 - "data directory is in use by another process" — only one process can open a data directory; connect to the running server instead. `backup basebackup` and `wal archive` do work alongside it.
 - `txn_status` is missing — never delete it: once the WAL has been truncated it is the only record of which transactions committed. Restore from a backup.
-- Clients cannot connect from another machine — set `server.host` to `0.0.0.0` (and enable TLS). This also exposes the observability port, including pprof.
+- Clients cannot connect from another machine — set `server.host` to `0.0.0.0` and require [TLS](#tls). This also exposes the observability port, including pprof.
 - "Target directory is not empty" — make sure the restore target is empty or pick a fresh directory.
 - "No archived WAL segments found" — verify `backup.archive_dir` and archive process is active.
 - "Checksum mismatch" — backup may be corrupted; re-run and verify; check transfer integrity.

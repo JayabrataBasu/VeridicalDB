@@ -1,0 +1,161 @@
+package engine
+
+import (
+	"sync"
+	"testing"
+
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
+)
+
+func TestSequences(t *testing.T) {
+	db, s := compatDB(t)
+	checkQueries(t, s, []sqlCase{
+		{`CREATE SEQUENCE s`, ""},
+		{`SELECT nextval('s'), nextval('public.s'::regclass), nextval('"s"')`, "1,2,3"},
+		{`SELECT currval('s'), lastval()`, "3,3"},
+		{`SELECT setval('s', 10)`, "10"},
+		{`SELECT nextval('s')`, "11"},
+		{`SELECT setval('s', 20, false), nextval('s'), nextval('s')`, "20,20,21"},
+		{`CREATE SEQUENCE IF NOT EXISTS s`, ""},
+		{`CREATE SEQUENCE d AS integer START WITH 10 INCREMENT BY -5 MINVALUE 0 MAXVALUE 10 CACHE 1 CYCLE`, ""},
+		{`SELECT nextval('d'), nextval('d'), nextval('d'), nextval('d')`, "10,5,0,10"},
+		{`ALTER SEQUENCE s RESTART WITH 100 INCREMENT BY 2`, ""},
+		{`SELECT nextval('s'), nextval('s')`, "100,102"},
+		{`ALTER SEQUENCE s RESTART`, ""},
+		{`SELECT nextval('s')`, "1"},
+		// Each row gets a value of its own.
+		{`CREATE TABLE a (id BIGINT DEFAULT nextval('s') PRIMARY KEY, v TEXT)`, ""},
+		{`INSERT INTO a (v) VALUES ('x'), ('y') RETURNING id`, "3|5"},
+		{`INSERT INTO a (v) SELECT v FROM a RETURNING id`, "7|9"},
+		{`SELECT nextval('s'), v FROM a WHERE id < 6 ORDER BY id`, "11,x|13,y"},
+		{`SELECT column_default FROM information_schema.columns WHERE table_name = 'a' AND column_name = 'id'`, "nextval('s'::regclass)"},
+		{`SELECT sequence_name, increment FROM information_schema.sequences ORDER BY 1`, "d,-5|s,2"},
+		{`SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY 1`, "d|s"},
+	})
+	other := db.NewSession()
+	mustExec(t, other, `USE d`)
+	for q, code := range map[string]string{
+		`SELECT currval('s')`:                                 "55000",
+		`SELECT lastval()`:                                    "55000",
+		`SELECT nextval('nosuch')`:                            sqlstate.UndefinedTable,
+		`SELECT nextval('a')`:                                 "42809",
+		`SELECT setval('s', 0)`:                               sqlstate.NumericOutOfRange,
+		`CREATE SEQUENCE s`:                                   sqlstate.DuplicateTable,
+		`CREATE SEQUENCE a`:                                   sqlstate.DuplicateTable,
+		`CREATE TABLE s (id INT)`:                             sqlstate.DuplicateTable,
+		`CREATE VIEW s AS SELECT 1`:                           sqlstate.DuplicateTable,
+		`ALTER TABLE a RENAME TO s`:                           sqlstate.DuplicateTable,
+		`CREATE SEQUENCE x INCREMENT BY 0`:                    "22023",
+		`CREATE SEQUENCE x MINVALUE 5 MAXVALUE 4`:             "22023",
+		`CREATE SEQUENCE x START WITH 0`:                      "22023",
+		`CREATE TABLE x (id INT DEFAULT nextval('q'))`:        sqlstate.UndefinedTable,
+		`DROP SEQUENCE s`:                                     "2BP01", // a.id uses it
+		`DROP SEQUENCE nosuch`:                                sqlstate.UndefinedTable,
+		`ALTER TABLE a ADD COLUMN n INT DEFAULT nextval('s')`: sqlstate.FeatureNotSupported,
+	} {
+		if _, err := other.ExecuteSQL(q); sqlstate.Of(err) != code {
+			t.Errorf("%s: got %v, want %s", q, err, code)
+		}
+	}
+	execAll(t, s, `CREATE SEQUENCE m MAXVALUE 2`, `SELECT nextval('m')`, `SELECT nextval('m')`)
+	if _, err := s.ExecuteSQL(`SELECT nextval('m')`); sqlstate.Of(err) != "2200H" {
+		t.Errorf("past the last value: %v", err)
+	}
+	execAll(t, s, `DROP SEQUENCE m, d`, `DROP SEQUENCE IF EXISTS m`, `ALTER TABLE a ALTER COLUMN id DROP DEFAULT`, `DROP SEQUENCE s`)
+	if _, err := s.ExecuteSQL(`BEGIN READ ONLY; `); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ExecuteSQL(`SELECT nextval('s')`); err == nil {
+		t.Error("nextval in a read-only transaction")
+	}
+}
+
+// A sequence that belongs to a column goes with it and stays ahead of its values.
+func TestOwnedSequences(t *testing.T) {
+	_, s := compatDB(t)
+	execAll(t, s, `CREATE TABLE a (id INT NOT NULL, x INT, v TEXT)`, `CREATE SEQUENCE q OWNED BY a.id`, `CREATE SEQUENCE r`,
+		`ALTER SEQUENCE public.r OWNED BY public.a.x`, `ALTER TABLE ONLY public.a ALTER COLUMN id SET DEFAULT nextval('public.q'::regclass)`,
+		`INSERT INTO a (id) VALUES (5)`)
+	checkQueries(t, s, []sqlCase{
+		{`INSERT INTO a (v) VALUES ('x') RETURNING id`, "6"},
+		{`SELECT pg_get_serial_sequence('a', 'id'), pg_get_serial_sequence('public.a', 'v')`, "public.q,NULL"},
+		{`ALTER TABLE a RENAME COLUMN id TO key`, ""},
+		{`ALTER TABLE a RENAME TO b`, ""},
+		{`SELECT pg_get_serial_sequence('b', 'key')`, "public.q"},
+		{`ALTER TABLE b DROP COLUMN x`, ""},
+		{`SELECT sequence_name FROM information_schema.sequences`, "q"},
+		{`DROP TABLE b`, ""},
+		{`SELECT count(*) FROM information_schema.sequences`, "0"},
+	})
+}
+
+// Those of SERIAL and identity columns have the names that PostgreSQL gives them.
+func TestSerialSequences(t *testing.T) {
+	_, s := compatDB(t)
+	execAll(t, s, `CREATE TABLE a (id SERIAL PRIMARY KEY, v TEXT)`, `CREATE TABLE b (id INT NOT NULL, v TEXT)`,
+		`ALTER TABLE public.b ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME public.b_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1)`)
+	checkQueries(t, s, []sqlCase{
+		{`SELECT pg_get_serial_sequence('a', 'id')`, "public.a_id_seq"},
+		{`INSERT INTO a (v) VALUES ('x') RETURNING id`, "1"},
+		{`SELECT currval('a_id_seq'), lastval(), currval(pg_get_serial_sequence('a', 'id'))`, "1,1,1"},
+		{`SELECT setval('a_id_seq', (SELECT max(id) FROM a) + 9)`, "10"},
+		{`INSERT INTO a (v) VALUES ('x') RETURNING id`, "11"},
+		{`SELECT nextval('a_id_seq')`, "12"},
+		{`SELECT setval('b_id_seq', 1, false)`, "1"},
+		{`INSERT INTO b (v) VALUES ('x') RETURNING id`, "1"},
+	})
+	if _, err := s.ExecuteSQL(`SELECT setval('a_id_seq', 3)`); sqlstate.Of(err) != sqlstate.FeatureNotSupported {
+		t.Errorf("lowering the values of a SERIAL column: %v", err)
+	}
+	mustExec(t, s, `CREATE TABLE c (id INT)`)
+	if _, err := s.ExecuteSQL(`ALTER TABLE c ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY`); err == nil {
+		t.Error("an identity column that may be NULL")
+	}
+}
+
+// No value is given out twice, whatever happens.
+func TestSequenceIsNotRepeated(t *testing.T) {
+	dir, db, s := newRecoveryDB(t)
+	mustExec(t, s, `CREATE SEQUENCE s`)
+	var mu sync.Mutex
+	seen := make(map[string]bool)
+	next := func(db *DB, n int) {
+		s := db.NewSession()
+		mustExec(t, s, `USE d`)
+		for range n {
+			r, err := s.ExecuteSQL(`SELECT nextval('s')`)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			if v := show(r); seen[v] {
+				t.Errorf("%s came twice", v)
+			} else {
+				seen[v] = true
+			}
+			mu.Unlock()
+		}
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			next(db, 20)
+		}()
+	}
+	wg.Wait()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openDurable(t, dir)
+	s = db.NewSession()
+	mustExec(t, s, `USE d`)
+	checkQueries(t, s, []sqlCase{{`SELECT nextval('s')`, "161"}}) // nothing is skipped after a clean stop
+	next(db, 5)
+	crash(t, db)
+	db = openDurable(t, dir)
+	defer func() { _ = db.Close() }()
+	next(db, 5)
+}

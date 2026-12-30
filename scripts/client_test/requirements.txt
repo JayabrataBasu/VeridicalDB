@@ -1,0 +1,8 @@
+alembic==1.20.1
+asyncpg==0.32.0
+Django==6.1.4
+pandas==3.1.2
+pg8000==1.31.8
+psycopg[binary]==3.3.11
+psycopg2-binary==2.9.13
+SQLAlchemy==2.1.10

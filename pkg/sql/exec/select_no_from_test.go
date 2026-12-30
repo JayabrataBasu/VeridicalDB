@@ -55,8 +55,8 @@ func TestSelectNoFromBasics(t *testing.T) {
 	if _, err := session.ExecuteSQL("SELECT *;"); err == nil {
 		t.Error("expected SELECT * with no FROM to error")
 	}
-	if _, err := session.ExecuteSQL("SELECT COUNT(*);"); err == nil {
-		t.Error("expected an aggregate with no FROM to error")
+	if r, err := session.ExecuteSQL("SELECT COUNT(*);"); err != nil || len(r.Rows) != 1 || intOf(r.Rows[0][0]) != 1 {
+		t.Errorf("SELECT COUNT(*) with no FROM: %v, %v, want 1", r, err)
 	}
 	if _, err := session.ExecuteSQL("SELECT some_column;"); err == nil {
 		t.Error("expected a bare column reference with no FROM to error")

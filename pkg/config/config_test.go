@@ -557,3 +557,25 @@ func TestUnusedSettings(t *testing.T) {
 		t.Errorf("wal_dir: %v", u)
 	}
 }
+
+func TestTLSRequired(t *testing.T) {
+	for _, test := range []struct {
+		tls  TLSConfig
+		want bool
+	}{
+		{TLSConfig{}, false},
+		{TLSConfig{Enabled: true}, false},
+		{TLSConfig{Enabled: true, ClientAuth: "verify"}, false},
+		{TLSConfig{Enabled: true, Required: true}, true},
+		// Otherwise a client avoids the check by not using TLS.
+		{TLSConfig{Enabled: true, ClientAuth: "require"}, true},
+		{TLSConfig{Enabled: true, ClientAuth: "require_and_verify"}, true},
+	} {
+		if got := test.tls.IsRequired(); got != test.want {
+			t.Errorf("%+v: got %v", test.tls, got)
+		}
+	}
+	if err := (&TLSConfig{Required: true}).Validate(); err == nil {
+		t.Error("required was accepted although TLS is not enabled")
+	}
+}

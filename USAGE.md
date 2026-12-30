@@ -1,289 +1,106 @@
-# VeridicalDB - Quick Start Guide
+# Using a release package
 
-Download the right file for your system and follow the steps below.
+A package contains one program, `veridicaldb`, which needs nothing else installed. To
+build it yourself, or to use Docker, see the
+[README](https://github.com/JayabrataBasu/VeridicalDB#start).
 
----
+## 1. Download
 
-## 📦 Which File Do I Download?
+Take the file for your system from the
+[releases page](https://github.com/JayabrataBasu/VeridicalDB/releases). VERSION stands
+for the version, such as `v3.0.0`. Do not use v2.0.0 or older: they have bugs that lose
+data.
 
-| Your System | Download This |
-|-------------|---------------|
-| **Linux** (Mint, Ubuntu, Debian, etc.) | `veridicaldb-linux.tar.gz` |
-| **Windows** (Intel/AMD PC) | `veridicaldb-windows.zip` |
-| **Mac** (M1/M2/M3 Apple Silicon) | `veridicaldb-mac-silicon.tar.gz` |
+| System | File |
+| --- | --- |
+| Linux, Intel or AMD | `veridicaldb-VERSION-linux-amd64.tar.gz` |
+| Linux, ARM | `veridicaldb-VERSION-linux-arm64.tar.gz` |
+| Mac, Apple Silicon | `veridicaldb-VERSION-darwin-arm64.tar.gz` |
+| Mac, Intel | `veridicaldb-VERSION-darwin-amd64.tar.gz` |
+| Windows, Intel or AMD | `veridicaldb-VERSION-windows-amd64.zip` |
+| Windows, ARM | `veridicaldb-VERSION-windows-arm64.zip` |
 
----
-
-## 🐧 Linux (Mint, Ubuntu, etc.)
-
-### Step 1: Extract
-
-Open Terminal and run:
+To check the download, get `SHA256SUMS` into the same directory:
 
 ```bash
-tar -xzf veridicaldb-linux.tar.gz
-cd veridicaldb
+sha256sum --check --ignore-missing SHA256SUMS     # on a Mac: shasum -a 256 --check --ignore-missing
 ```
 
-### Step 2: Initialize (first time only)
+On Windows, compare it with the output of `Get-FileHash FILE -Algorithm SHA256`.
+
+## 2. Create a database
+
+On Linux and Mac:
 
 ```bash
+tar -xzf veridicaldb-VERSION-linux-amd64.tar.gz
+cd veridicaldb-VERSION-linux-amd64
 ./veridicaldb init
 ```
 
-This creates a `data` folder and config file.
-
-### Step 3: Run
-
-```bash
-./veridicaldb
-```
-
-That's it! You should see the VeridicalDB banner and prompt.
-
-### Troubleshooting
-
-If you get "Permission denied":
-
-```bash
-chmod +x veridicaldb
-./veridicaldb
-```
-
----
-
-## 🪟 Windows
-
-### Step 1: Extract
-
-1. Right-click `veridicaldb-windows.zip`
-2. Click **"Extract All..."**
-3. Choose a location (e.g., Desktop)
-4. Click **Extract**
-
-### Step 2: Initialize (first time only)
-
-Open PowerShell or Command Prompt:
+On Windows, extract the zip file, then in PowerShell:
 
 ```powershell
-cd C:\Users\YourName\Desktop\veridicaldb
+cd veridicaldb-VERSION-windows-amd64
 .\veridicaldb.exe init
 ```
 
-This creates a `data` folder and config file.
+This creates the directory `data` and the configuration file `veridicaldb.yaml`, and
+shows the password of the user `admin`. Keep it. The later steps have to be run in the
+same directory, since that is where the two are looked for.
 
-### Step 3: Run
+The programs are not signed, so the system may refuse to start them. If you trust the
+download:
 
-**Option A - Command line:**
+- Mac: `xattr -d com.apple.quarantine veridicaldb`
+- Windows: click "More info", then "Run anyway"
 
-```powershell
-.\veridicaldb.exe
-```
+## 3. Use it
 
-**Option B - Double-click:**
-After running `init` once, you can double-click `veridicaldb.exe` to start.
-
-### Troubleshooting
-
-**"Windows protected your PC" warning:**
-
-1. Click **"More info"**
-2. Click **"Run anyway"**
-
-**"Data directory does not exist" error:**
-Run `.\veridicaldb.exe init` first (Step 2 above).
-
-**Window closes immediately:**
-Run from PowerShell to see error messages.
-
-**"veridicaldb.exe is not recognized":**
-Make sure you're in the correct folder. Use `dir` to list files.
-
----
-
-## 🍎 Mac (Apple Silicon - M1/M2/M3)
-
-### Step 1: Extract
-
-Open Terminal and run:
+**As a server**, for applications and tools:
 
 ```bash
-tar -xzf veridicaldb-mac-silicon.tar.gz
-cd veridicaldb
+./veridicaldb --serve
+psql -h localhost -U admin -d default       # in another terminal
 ```
 
-### Step 2: Initialize (first time only)
+`psql` comes with PostgreSQL; any other PostgreSQL client will do. The
+[README](https://github.com/JayabrataBasu/VeridicalDB#connect-from-your-language) shows
+how to connect from Python, Node.js, Go and Java.
 
-```bash
-./veridicaldb init
-```
-
-This creates a `data` folder and config file.
-
-### Step 3: Run
+**As a shell**, without a server or password:
 
 ```bash
 ./veridicaldb
 ```
-
-### Troubleshooting
-
-**"cannot be opened because the developer cannot be verified":**
-
-```bash
-xattr -d com.apple.quarantine veridicaldb
-./veridicaldb
-```
-
-**Permission denied:**
-
-```bash
-chmod +x veridicaldb
-./veridicaldb
-```
-
----
-
-## ✅ Verify Your Download (Optional)
-
-Check that your download wasn't corrupted:
-
-**Linux/Mac:**
-
-```bash
-sha256sum veridicaldb-linux.tar.gz
-# Compare with the hash in SHA256SUMS file
-```
-
-**Windows (PowerShell):**
-
-```powershell
-Get-FileHash veridicaldb-windows.zip -Algorithm SHA256
-```
-
----
-
-## 🎮 Basic Usage
-
-Once VeridicalDB is running, try these commands:
 
 ```sql
--- Create a table
-CREATE TABLE users (id INT, name TEXT);
-
--- Insert data
-INSERT INTO users VALUES (1, 'Alice');
-INSERT INTO users VALUES (2, 'Bob');
-
--- Query data
-SELECT * FROM users;
-
--- Create a view
-CREATE VIEW active_users AS SELECT id, name FROM users WHERE active = true;
-
--- Query the view
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT true);
+INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
+UPDATE users SET active = false WHERE name = 'Bob';
+CREATE VIEW active_users AS SELECT id, name FROM users WHERE active;
 SELECT * FROM active_users;
-
--- Exit
-\quit
 ```
 
----
+Type `\?` for help and `\q` to leave.
 
-## More details & advanced topics
+**In the terminal UI**: `./veridicaldb --tui`
 
-For advanced usage (TLS configuration, backups & PITR, WAL archiving, restore procedures, and security best practices), see `OPERATIONS.md`.
+Only one of these can use a data directory at a time.
 
-veridicaldb restore /backups/backup_20260106_120000.tar.gz /data/restored \
-  --target-time "2026-01-06T15:30:00Z" \
-  --archive-dir /wal_archive
+## Next
 
-```
+[OPERATIONS.md](OPERATIONS.md) explains how to run it as a service, add users, allow
+connections from other machines, and make backups.
 
-### Backup Strategy Recommendations
+## Problems
 
-#### Daily Full Backup with Continuous WAL Archiving
+| Message | What to do |
+| --- | --- |
+| `Permission denied` | `chmod +x veridicaldb` |
+| `data directory is in use by another process` | Stop the server, shell or UI that is still running, or connect to the server |
+| `Connection refused` from another machine | Set `server.host` to `0.0.0.0` in `veridicaldb.yaml`, and [turn on TLS](OPERATIONS.md#tls) |
+| The window closes at once (Windows) | Start it from PowerShell to see the message |
+| Forgotten password | See [OPERATIONS.md](OPERATIONS.md#users) |
 
-```bash
-# Cron job for daily backup at 2 AM
-0 2 * * * /usr/local/bin/veridicaldb backup basebackup --output /backups/daily_$(date +\%Y\%m\%d)
-
-# Archive WAL every 15 minutes
-*/15 * * * * /usr/local/bin/veridicaldb wal archive
-```
-
-#### Backup Verification
-
-Always verify backups after creation:
-
-```bash
-# Verify backup integrity
-veridicaldb backup verify /backups/backup_20260106_153000.tar.gz
-
-# Output: Backup verification successful!
-```
-
-### Disaster Recovery Workflow
-
-1. **Identify the recovery target** - Determine the point in time or LSN to recover to
-2. **Locate the appropriate base backup** - Find the latest backup before your target time
-3. **Verify backup integrity** - Run `veridicaldb backup verify`
-4. **Perform restore** - Use `veridicaldb restore` with appropriate options
-5. **Verify restored data** - Start the database and verify data integrity
-6. **Update configuration** - Point your application to the restored database
-
-### Backup Metadata
-
-Each backup includes a metadata file (`*.meta.json`) containing:
-
-```json
-{
-  "id": "backup_20260106_153000",
-  "start_time": "2026-01-06T15:30:00Z",
-  "end_time": "2026-01-06T15:30:02Z",
-  "start_lsn": 1234,
-  "end_lsn": 5678,
-  "data_dir": "./data",
-  "size": 1048576,
-  "checksum": "abc123...",
-  "compressed": true,
-  "files": {
-    "tables/users.dat": "file_checksum..."
-  },
-  "version": 1
-}
-```
-
-### Troubleshooting
-
-**"Target directory is not empty"**
-
-- The restore target must be empty or non-existent
-- Remove existing files or choose a different directory
-
-**"No archived WAL segments found"**
-
-- Ensure WAL archiving is enabled and running
-- Check the archive directory path in configuration
-
-**"Checksum mismatch"**
-
-- Backup may be corrupted during transfer
-- Re-download or re-copy the backup file
-
----
-
-## ❓ Getting Help
-
-- Type `\help` in the VeridicalDB prompt for available commands
-- Report issues: <https://github.com/JayabrataBasu/VeridicalDB/issues>
-
----
-
-## 📋 System Requirements
-
-- **Linux:** Any 64-bit x86 distribution (Mint 20+, Ubuntu 20.04+, etc.)
-- **Windows:** Windows 10 or 11 (64-bit Intel/AMD)
-- **Mac:** macOS 11+ with Apple Silicon (M1/M2/M3)
-
-No additional software or dependencies required!
+Please report bugs at <https://github.com/JayabrataBasu/VeridicalDB/issues>.

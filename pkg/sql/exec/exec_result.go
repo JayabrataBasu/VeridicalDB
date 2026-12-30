@@ -18,4 +18,6 @@ type Result struct {
 	Columns      []string
 	Rows         [][]catalog.Value
 	RowsAffected int
+
+	elems []catalog.DataType // of the elements of columns that are arrays, or nil
 }

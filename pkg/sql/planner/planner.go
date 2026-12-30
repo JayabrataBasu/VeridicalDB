@@ -519,7 +519,7 @@ func convertLiteralToStatsValue(lit *ast.LiteralExpr) stats.Value {
 		return stats.Value{Type: catalog.TypeInt32, IntVal: int64(val.Int32), IsNull: val.IsNull}
 	case catalog.TypeInt64:
 		return stats.Value{Type: catalog.TypeInt64, IntVal: val.Int64, IsNull: val.IsNull}
-	case catalog.TypeFloat64:
+	case catalog.TypeFloat64, catalog.TypeDecimal:
 		return stats.Value{Type: catalog.TypeFloat64, FloatVal: val.Float64, IsNull: val.IsNull}
 	case catalog.TypeText:
 		return stats.Value{Type: catalog.TypeText, StringVal: val.Text, IsNull: val.IsNull}
@@ -736,6 +736,16 @@ func IndexKey(schema *catalog.Schema, column string, v catalog.Value) ([]byte, b
 			v = catalog.NewFloat64(float64(v.Int32))
 		case col.Type == catalog.TypeFloat64 && v.Type == catalog.TypeInt64:
 			v = catalog.NewFloat64(float64(v.Int64))
+		case col.Type == catalog.TypeFloat64 && v.Type == catalog.TypeDecimal:
+			v = catalog.NewFloat64(v.Float64)
+		case col.Type == catalog.TypeDecimal && (v.Type == catalog.TypeInt32 || v.Type == catalog.TypeInt64):
+			v = catalog.NewDecimal(v.Decimal())
+		case col.Type == catalog.TypeUUID && v.Type == catalog.TypeText:
+			id, ok := catalog.ParseUUID(v.Text)
+			if !ok {
+				return nil, false
+			}
+			v = id
 		case (col.Type == catalog.TypeInt32 || col.Type == catalog.TypeInt64) &&
 			(v.Type == catalog.TypeInt32 || v.Type == catalog.TypeInt64): // same encoding
 		case col.Type == catalog.TypeDate && v.Type == catalog.TypeText:
@@ -768,11 +778,20 @@ func EncodeValueForIndex(v catalog.Value) ([]byte, error) {
 			return []byte{1}, nil
 		}
 		return []byte{0}, nil
-	case catalog.TypeText:
+	case catalog.TypeText, catalog.TypeUUID, catalog.TypeBytes:
 		return append([]byte{0x01}, []byte(v.Text)...), nil
+	case catalog.TypeDecimal:
+		return v.Decimal().Key(), nil
 	case catalog.TypeDate:
 		return btree.EncodeIntKey(v.Date.Unix()), nil
-	case catalog.TypeTimestamp:
+	case catalog.TypeTimestamp, catalog.TypeTimestampTZ:
+		if !catalog.InNanos(v.Timestamp) { // before or after all others
+			nanos := int64(math.MaxInt64)
+			if v.Timestamp.Year() < 1970 {
+				nanos = math.MinInt64
+			}
+			return append(btree.EncodeIntKey(nanos), btree.EncodeIntKey(v.Timestamp.UnixMicro())...), nil
+		}
 		return btree.EncodeIntKey(v.Timestamp.UnixNano()), nil
 	case catalog.TypeFloat64:
 		// The bits of a float sort like the float itself, except that negative

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
@@ -59,13 +61,15 @@ func (e TriggerEvent) String() string {
 // TriggerMeta holds metadata for a trigger. TableName is qualified by database;
 // see Qualify.
 type TriggerMeta struct {
-	Name         string        `json:"name"`
-	TableName    string        `json:"table_name"`
-	Timing       TriggerTiming `json:"timing"`
-	Event        TriggerEvent  `json:"event"`
-	ForEachRow   bool          `json:"for_each_row"`
-	FunctionName string        `json:"function_name"`
-	Enabled      bool          `json:"enabled"`
+	Name         string         `json:"name"`
+	TableName    string         `json:"table_name"`
+	Timing       TriggerTiming  `json:"timing"`
+	Event        TriggerEvent   `json:"event"` // the first of Events
+	Events       []TriggerEvent `json:"events,omitempty"`
+	When         string         `json:"when,omitempty"` // a condition, or nothing
+	ForEachRow   bool           `json:"for_each_row"`
+	FunctionName string         `json:"function_name"`
+	Enabled      bool           `json:"enabled"`
 }
 
 // TriggerCatalog manages trigger metadata.
@@ -218,11 +222,24 @@ func (tc *TriggerCatalog) GetTriggersForTableEvent(tableName string, timing Trig
 
 	var result []*TriggerMeta
 	for _, t := range tableTriggers {
-		if t.Timing == timing && t.Event == event && t.Enabled {
+		if t.Timing == timing && (t.Event == event || slices.Contains(t.Events, event)) && t.Enabled {
 			result = append(result, t)
 		}
 	}
+	slices.SortFunc(result, func(a, b *TriggerMeta) int { return strings.Compare(a.Name, b.Name) }) // the order they run in
 	return result
+}
+
+// EventNames returns the events that fire a trigger, for display.
+func (t *TriggerMeta) EventNames() string {
+	if len(t.Events) == 0 {
+		return t.Event.String()
+	}
+	names := make([]string, len(t.Events))
+	for i, event := range t.Events {
+		names[i] = event.String()
+	}
+	return strings.Join(names, " OR ")
 }
 
 // ListAllTriggers returns all triggers.

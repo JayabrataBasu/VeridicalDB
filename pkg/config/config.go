@@ -55,6 +55,10 @@ type TLSConfig struct {
 	// Enabled indicates whether TLS is enabled
 	Enabled bool `json:"enabled" yaml:"enabled"`
 
+	// Required refuses clients that do not use TLS, before they can send their
+	// password. It is implied if clients need a certificate.
+	Required bool `json:"required" yaml:"required"`
+
 	// CertFile is the path to the server certificate file (PEM format)
 	CertFile string `json:"cert_file" yaml:"cert_file"`
 
@@ -223,12 +227,18 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// LoadFile is like Load, but an error if path is given and does not exist.
+// DefaultFile is the configuration file that is used if none is named.
+const DefaultFile = "veridicaldb.yaml"
+
+// LoadFile is like Load, but it is an error if path is given and does not exist.
+// If path is empty, DefaultFile in the current directory is read if it exists.
 func LoadFile(path string) (*Config, error) {
 	if path != "" {
 		if _, err := os.Stat(path); err != nil {
 			return nil, fmt.Errorf("config file: %w", err)
 		}
+	} else {
+		path = DefaultFile
 	}
 	return Load(path)
 }
@@ -361,9 +371,17 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// IsRequired reports whether clients must use TLS.
+func (t *TLSConfig) IsRequired() bool {
+	return t.Enabled && (t.Required || t.ClientAuth == "require" || t.ClientAuth == "require_and_verify")
+}
+
 // Validate checks if the TLS configuration is valid.
 func (t *TLSConfig) Validate() error {
 	if !t.Enabled {
+		if t.Required {
+			return fmt.Errorf("required needs enabled: true")
+		}
 		return nil
 	}
 

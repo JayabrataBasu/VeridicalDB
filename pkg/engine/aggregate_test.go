@@ -117,7 +117,7 @@ func TestAggregateExpressionsAndDistinct(t *testing.T) {
 	for q, want := range map[string][]string{
 		`SELECT COUNT(DISTINCT n), SUM(DISTINCT n), COUNT(n) FROM o`:                                                                     {"2|12|3"},
 		`SELECT SUM(n) + 1 AS x FROM o`:                                                                                                  {"18"},
-		`SELECT a, SUM(n) * 1.5 AS x FROM o GROUP BY a ORDER BY x`:                                                                       {"2|10.5", "1|15"},
+		`SELECT a, SUM(n) * 1.5 AS x FROM o GROUP BY a ORDER BY x`:                                                                       {"2|10.5", "1|15.0"},
 		`SELECT a FROM o GROUP BY a HAVING COUNT(DISTINCT n) = 1 AND SUM(n) > 8`:                                                         {"1"},
 		`SELECT o.a, names.name, tags.tag FROM o JOIN names ON o.a = names.id JOIN tags ON tags.id = names.id ORDER BY o.a DESC LIMIT 1`: {"2|y|q"},
 		`SELECT * FROM names JOIN tags ON names.id = tags.id AND tags.tag IN ('q')`:                                                      {"2|y|2|q"},

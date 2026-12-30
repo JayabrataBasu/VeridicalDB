@@ -5,8 +5,6 @@ import (
 	"testing"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
-	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 )
 
@@ -458,36 +456,6 @@ func TestMVCCCorrelatedSubqueries(t *testing.T) {
 	}
 
 	// Correlated scalar subquery: select employees whose salary > avg salary of their dept
-	// Sanity check: substitution should replace e.dept with literal 'A' for id=2 row
-	meta, _ := session.Catalog().GetTable("emp")
-	outerRow := []catalog.Value{catalog.NewInt32(2), catalog.NewText("A"), catalog.NewInt32(200)}
-	p := parse.NewParser("SELECT AVG(salary) FROM emp WHERE dept = e.dept")
-	parsed, perr := p.Parse()
-	if perr != nil {
-		t.Fatalf("parse failed: %v", perr)
-	}
-	sel, ok := parsed.(*ast.SelectStmt)
-	if !ok {
-		t.Fatalf("unexpected parsed type: %T", parsed)
-	}
-	sub := session.executor.substituteCorrelatedSelectUsingSchema(sel, meta.Schema, outerRow)
-	// Expect WHERE right side to be a literal 'A'
-	if sub.Where == nil {
-		t.Fatalf("expected substituted WHERE, got nil")
-	}
-	be, ok := sub.Where.(*ast.BinaryExpr)
-	if !ok {
-		t.Fatalf("expected WHERE to be BinaryExpr after substitution, got %T", sub.Where)
-	}
-	// right side should be a LiteralExpr with text 'A' (or Value.Text)
-	lit, ok := be.Right.(*ast.LiteralExpr)
-	if !ok {
-		t.Fatalf("expected RHS to be LiteralExpr after substitution, got %T", be.Right)
-	}
-	if lit.Value.Type != catalog.TypeText || lit.Value.Text != "A" {
-		t.Fatalf("expected RHS literal 'A', got %#v", lit.Value)
-	}
-	// Now run the real query
 	res, err := session.ExecuteSQL("SELECT id FROM emp e WHERE salary > (SELECT AVG(salary) FROM emp WHERE dept = e.dept) ORDER BY id;")
 	if err != nil {
 		t.Fatalf("correlated scalar subquery failed: %v", err)
@@ -497,28 +465,6 @@ func TestMVCCCorrelatedSubqueries(t *testing.T) {
 	}
 
 	// Correlated IN subquery
-	// Sanity: ensure substitution replaces e.salary with literal for outer row id=1 and id=3
-	p2 := parse.NewParser("SELECT id FROM emp WHERE salary > e.salary")
-	parsed2, perr := p2.Parse()
-	if perr != nil {
-		t.Fatalf("parse failed: %v", perr)
-	}
-	sel2, ok := parsed2.(*ast.SelectStmt)
-	if !ok {
-		t.Fatalf("unexpected parsed type: %T", parsed2)
-	}
-	sub2 := session.executor.substituteCorrelatedSelectUsingSchema(sel2, meta.Schema, outerRow)
-	if sub2.Where == nil {
-		t.Fatalf("expected substituted WHERE in IN subquery, got nil")
-	}
-	be2, ok := sub2.Where.(*ast.BinaryExpr)
-	if !ok {
-		t.Fatalf("expected BinaryExpr for substituted WHERE, got %T", sub2.Where)
-	}
-	if _, ok := be2.Right.(*ast.LiteralExpr); !ok {
-		t.Fatalf("expected RHS to be LiteralExpr after substitution, got %T", be2.Right)
-	}
-
 	res, err = session.ExecuteSQL("SELECT id FROM emp e WHERE id IN (SELECT id FROM emp WHERE salary < 150) ORDER BY id;")
 	if err != nil {
 		t.Fatalf("correlated IN subquery failed: %v", err)

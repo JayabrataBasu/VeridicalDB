@@ -14,7 +14,7 @@ func TestTypesAndEncoding(t *testing.T) {
 		{Name: "created", Type: TypeTimestamp, NotNull: false},
 	})
 
-	now := time.Now().Truncate(time.Nanosecond)
+	now := time.Now().Round(time.Microsecond).Truncate(time.Nanosecond)
 	values := []Value{
 		NewInt32(42),
 		NewText("Alice"),

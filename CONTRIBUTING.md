@@ -52,5 +52,7 @@ The hook runs the `scripts/pre-commit.sh` script; if `golangci-lint` isn't insta
 
 - Fast tests: `go test ./...`.
 - Lint only: `make lint`.
+- Drivers and ORMs: `make test-clients` (needs Python 3, Node.js and a network the first time).
+- SQL through the shell: `./scripts/smoke_test.sh`.
 
 If anything in CI behaves unexpectedly on your OS, open an issue or ping maintainers — we can help adapt the Makefile.

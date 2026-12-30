@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/txn"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/wal"
@@ -130,13 +133,8 @@ func (m *MVCCTableManager) Insert(tableName string, values []Value, tx *txn.Tran
 	// Wrap with MVCC header
 	mvccData := txn.WrapWithMVCC(header, rowData)
 
-	// Insert into storage. The WAL record is logged and durably flushed
-	// from within beforeFlush, once the real (page, slot) are known but
-	// before the page itself is fsynced — so the on-disk page never
-	// reflects a write whose WAL record isn't already durable. See
-	// AUDIT_2026-10.md finding S3: this used to write+fsync the page
-	// first and log the WAL record after, inverting the write-ahead
-	// invariant.
+	// The insert is logged once its page and slot are known. Storage flushes the
+	// log before it writes the page; see AUDIT_2026-10.md finding S3.
 	file := meta.StorageName()
 	var rid storage.RID
 	var err2 error
@@ -145,9 +143,6 @@ func (m *MVCCTableManager) Insert(tableName string, values []Value, tx *txn.Tran
 			lsn, err := m.txnLogger.LogInsert(tx.ID, file, pageID, uint16(slot), mvccData)
 			if err != nil {
 				return wal.InvalidLSN, fmt.Errorf("log insert: %w", err)
-			}
-			if err := m.txnLogger.WAL().Flush(); err != nil {
-				return wal.InvalidLSN, fmt.Errorf("flush wal: %w", err)
 			}
 			return lsn, nil
 		})
@@ -196,7 +191,7 @@ func (m *MVCCTableManager) FetchWithMVCC(tableName string, rid storage.RID) (*MV
 
 // errRowGone means another transaction committed a delete or update of a row
 // this transaction can still see.
-var errRowGone = errors.New("cannot modify tuple: already modified")
+var errRowGone = sqlstate.Errorf(sqlstate.SerializationFailure, "cannot modify tuple: already modified by another transaction")
 
 // MarkDeleted sets the XMax on a tuple to mark it as deleted.
 // This is called during DELETE and UPDATE operations.
@@ -214,6 +209,9 @@ func (m *MVCCTableManager) MarkDeleted(rid storage.RID, tx *txn.Transaction) err
 		if !canMod {
 			return 0, false, errRowGone
 		}
+		if err := m.txnMgr.CheckLock(tx.ID, txn.RowID{Table: rid.Table, Page: rid.Page, Slot: slot}); err != nil {
+			return 0, false, err
+		}
 		tx.Writes = append(tx.Writes, txn.Write{Table: rid.Table, Page: rid.Page, Slot: slot, OldXMax: h.XMax})
 		return tx.ID, true, nil
 	})
@@ -221,6 +219,23 @@ func (m *MVCCTableManager) MarkDeleted(rid storage.RID, tx *txn.Transaction) err
 		tx.Writes = tx.Writes[:mark]
 	}
 	return err
+}
+
+// LockRow keeps other transactions from changing or locking a row until tx ends.
+// It fails like MarkDeleted if one has done so already.
+func (m *MVCCTableManager) LockRow(rid storage.RID, tx *txn.Transaction) error {
+	// The page is locked meanwhile, so that no other transaction can change the
+	// row between the check and the lock.
+	return m.setXMax(rid.Table, rid.Page, []uint16{rid.Slot}, tx, func(slot uint16, h *txn.MVCCHeader) (txn.TxID, bool, error) {
+		canMod, err := txn.CanModify(h, tx.ID, m.txnMgr)
+		if err != nil {
+			return 0, false, err
+		}
+		if !canMod {
+			return 0, false, errRowGone
+		}
+		return 0, false, m.txnMgr.LockRow(tx, txn.RowID{Table: rid.Table, Page: rid.Page, Slot: slot})
+	})
 }
 
 // TruncateTable deletes every row visible to the transaction and returns how
@@ -250,6 +265,9 @@ func (m *MVCCTableManager) TruncateTable(tableName string, tx *txn.Transaction) 
 			if !canMod {
 				return 0, false, errRowGone
 			}
+			if err := m.txnMgr.CheckLock(tx.ID, txn.RowID{Table: file, Page: page, Slot: slot}); err != nil {
+				return 0, false, err
+			}
 			tx.Writes = append(tx.Writes, txn.Write{Table: file, Page: page, Slot: slot, OldXMax: h.XMax})
 			return tx.ID, true, nil
 		})
@@ -264,7 +282,7 @@ func (m *MVCCTableManager) TruncateTable(tableName string, tx *txn.Transaction) 
 
 // setXMax changes the XMax of tuples on one page. For each slot (all if nil),
 // choose gets the tuple's header and returns the new XMax and whether to set
-// it. The change is durably logged before the page is written; see
+// it. The change is logged before the page is written; see
 // AUDIT_2026-10.md finding S3.
 func (m *MVCCTableManager) setXMax(file string, page uint32, slots []uint16, tx *txn.Transaction, choose func(slot uint16, h *txn.MVCCHeader) (txn.TxID, bool, error)) error {
 	var last wal.LSN
@@ -292,9 +310,6 @@ func (m *MVCCTableManager) setXMax(file string, page uint32, slots []uint16, tx 
 		return m.tm.storage.UpdateTuples(file, page, slots, change, nil)
 	}
 	return m.tm.storage.UpdateTuples(file, page, slots, change, func() (wal.LSN, error) {
-		if err := m.txnLogger.WAL().Flush(); err != nil {
-			return wal.InvalidLSN, fmt.Errorf("flush wal: %w", err)
-		}
 		return last, nil
 	})
 }
@@ -433,6 +448,58 @@ func (m *MVCCTableManager) Catalog() *Catalog {
 // GetTableMeta returns the full table metadata.
 func (m *MVCCTableManager) GetTableMeta(name string) (*TableMeta, error) {
 	return m.tm.GetTableMeta(name)
+}
+
+// RewriteTable changes a table's metadata like AlterTable, and stores each row
+// version anew with the values that convert returns, or without it if that
+// returns false. Which transactions see a version stays the same. The caller has
+// locked the schema exclusively, and updates the indexes.
+func (m *MVCCTableManager) RewriteTable(name string, change func(*TableMeta), convert func(next *TableMeta, row *MVCCRow) ([]Value, bool, error)) (*TableMeta, error) {
+	meta, err := m.tm.catalog.GetTable(name)
+	if err != nil {
+		return nil, err
+	}
+	old := meta.StorageName()
+	// Each file has a name never used before, which the log could mention.
+	base, version := old, 0
+	if i := strings.LastIndex(old, "~"); i >= 0 {
+		if n, err := strconv.Atoi(old[i+1:]); err == nil {
+			base, version = old[:i], n
+		}
+	}
+	prepare := func(t *TableMeta) error {
+		change(t)
+		t.Layout = nil
+		t.File = fmt.Sprintf("%s~%d", base, version+1)
+		for i := range t.Columns {
+			t.Columns[i].Micros = true
+		}
+		return nil
+	}
+	next := meta.clone()
+	_ = prepare(next)
+	next.finish()
+	err = m.tm.storage.Load(next.File, func(add func([]byte) error) error {
+		return m.ScanVersions(name, func(row *MVCCRow) (bool, error) {
+			values, keep, err := convert(next, row)
+			if err != nil || !keep {
+				return true, err
+			}
+			data, err := next.EncodeRow(values)
+			if err != nil {
+				return false, err
+			}
+			return true, add(txn.WrapWithMVCC(row.Header, data))
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	changed, err := m.tm.AlterTable(name, prepare)
+	if err != nil {
+		return nil, errors.Join(err, m.tm.storage.DropTable(next.File))
+	}
+	return changed, m.tm.storage.DropTable(old)
 }
 
 // AlterTable changes a table's metadata; see Catalog.AlterTable.
