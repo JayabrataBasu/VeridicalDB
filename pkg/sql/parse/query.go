@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
@@ -343,6 +344,10 @@ func (p *Parser) parseFromItem() (fromItem, error) {
 		}
 		err = p.expect(token.TOKEN_RPAREN)
 	} else {
+		if p.is("ONLY") && p.peek.Type != token.TOKEN_COMMA && p.peek.Type != token.TOKEN_EOF {
+			p.nextToken() // no table has others that inherit from it
+		}
+		p.noteName(p.peek.Type == token.TOKEN_LPAREN)
 		item.name, err = p.parseTableName()
 	}
 	if err != nil {
@@ -407,10 +412,17 @@ func (p *Parser) parseTableFunction(name string) (fromItem, error) {
 		}
 	}
 	if !ast.ReturnsSet(fn.Name) { // one value is one row
-		if len(fn.Columns) != 1 || fn.Ordinality {
-			return item, sqlstate.Errorf(sqlstate.FeatureNotSupported, "function %s in FROM has only one column", name)
+		columns := []ast.SelectColumn{{Expression: &ast.FunctionExpr{Name: fn.Name, Args: fn.Args}}}
+		if fn.Ordinality {
+			columns = append(columns, ast.SelectColumn{Expression: &ast.LiteralExpr{Value: catalog.NewInt64(1)}, Alias: "ordinality"})
 		}
-		item.subquery = &ast.SelectStmt{Columns: []ast.SelectColumn{{Expression: &ast.FunctionExpr{Name: fn.Name, Args: fn.Args}, Alias: fn.Columns[0]}}}
+		if len(fn.Columns) > len(columns) {
+			return item, sqlstate.Errorf(sqlstate.FeatureNotSupported, "function %s in FROM has only %d column(s)", name, len(columns))
+		}
+		for i, column := range fn.Columns {
+			columns[i].Alias = column
+		}
+		item.subquery = &ast.SelectStmt{Columns: columns}
 		return item, nil
 	}
 	item.subquery = &ast.SelectStmt{Columns: []ast.SelectColumn{{Star: true}}, Function: fn}

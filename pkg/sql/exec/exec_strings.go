@@ -104,6 +104,12 @@ func exprToString(expr ast.Expression) string {
 		if e.Name == "ARRAY" {
 			return "ARRAY[" + listSQL(e.Args) + "]"
 		}
+		switch e.Name {
+		case "CURRENT_TIMESTAMP", "CURRENT_DATE", "LOCALTIMESTAMP", "CURRENT_USER", "SESSION_USER", "CURRENT_CATALOG", "CURRENT_SCHEMA":
+			if len(e.Args) == 0 {
+				return e.Name
+			}
+		}
 		return fmt.Sprintf("%s(%s)", e.Name, listSQL(e.Args))
 
 	case *ast.CaseExpr:

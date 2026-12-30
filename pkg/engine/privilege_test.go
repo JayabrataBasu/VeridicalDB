@@ -272,3 +272,31 @@ func TestUserStatementsAsInPostgreSQL(t *testing.T) {
 	wantDenied(t, bob, `ALTER USER bob SUPERUSER`)
 	mustExec(t, bob, `ALTER USER bob PASSWORD 'mine'`)
 }
+
+// The condition of a MERGE says something about the rows of its target.
+func TestMergeNeedsToReadItsTarget(t *testing.T) {
+	_, root, bob := newPrivilegeDB(t)
+	wantDenied(t, bob, `MERGE INTO secret USING open ON 1/(CASE WHEN secret.data LIKE 'c%' THEN 0 ELSE 1 END) = 1 WHEN MATCHED THEN DO NOTHING`)
+	execAll(t, root, `GRANT INSERT ON secret TO bob`, `GRANT UPDATE ON secret TO bob`)
+	wantDenied(t, bob, `MERGE INTO secret USING open ON secret.id = open.id WHEN MATCHED THEN UPDATE SET data = 'x'`)
+	wantDenied(t, bob, `MERGE INTO secret USING open ON secret.id = open.id WHEN NOT MATCHED THEN INSERT (id) VALUES (9)`)
+	execAll(t, root, `GRANT SELECT ON secret TO bob`)
+	mustExec(t, bob, `MERGE INTO secret USING open ON secret.id = open.id WHEN MATCHED THEN UPDATE SET data = 'x'`)
+}
+
+// As in PostgreSQL, the right to change rows is not one to find out what is in them.
+func TestConditionsNeedToReadTheTable(t *testing.T) {
+	_, root, bob := newPrivilegeDB(t)
+	execAll(t, root, `CREATE UNIQUE INDEX secret_key ON secret (id)`, `GRANT INSERT ON secret TO bob`, `GRANT UPDATE ON secret TO bob`, `GRANT DELETE ON secret TO bob`)
+	for _, q := range []string{
+		`UPDATE secret SET id = 1 WHERE data LIKE 'c%'`,
+		`UPDATE secret SET id = length(data)`,
+		`DELETE FROM secret WHERE data LIKE 'x%'`,
+		`DELETE FROM secret s WHERE EXISTS (SELECT 1 FROM open WHERE s.data LIKE 'c%')`,
+		`UPDATE secret SET id = (SELECT max(secret.id) FROM open)`,
+		`INSERT INTO secret VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = 1 WHERE secret.data LIKE 'c%'`,
+	} {
+		wantDenied(t, bob, q)
+	}
+	execAll(t, bob, `UPDATE secret SET data = 'x'`, `UPDATE secret SET data = (SELECT data FROM open WHERE id = 1)`, `DELETE FROM secret`, `INSERT INTO secret VALUES (2, 'y')`)
+}

@@ -416,16 +416,33 @@ func (c *Conn) handleMessage(msgType byte, payload []byte) error {
 	return c.fail(err)
 }
 
-// handleStartup processes the initial startup handshake.
+// handleStartup processes the initial startup handshake. Before the startup
+// message itself a client may ask once for each kind of encryption.
 func (c *Conn) handleStartup() error {
+	asked := make(map[int32]bool)
+	for {
+		request, err := c.startupMessage()
+		if err != nil || request == 0 {
+			return err
+		}
+		if asked[request] {
+			return fmt.Errorf("the client asked twice for the same encryption")
+		}
+		asked[request] = true
+	}
+}
+
+// startupMessage handles one message of the handshake. If that asked for
+// encryption, which has been answered, it returns its code, otherwise 0.
+func (c *Conn) startupMessage() (request int32, err error) {
 	// Read startup message
 	length, payload, err := c.reader.ReadStartup()
 	if err != nil {
-		return fmt.Errorf("read startup: %w", err)
+		return 0, fmt.Errorf("read startup: %w", err)
 	}
 
 	if length < 8 {
-		return fmt.Errorf("startup message too short")
+		return 0, fmt.Errorf("startup message too short")
 	}
 
 	// First 4 bytes of payload are the protocol version or special code
@@ -434,28 +451,28 @@ func (c *Conn) handleStartup() error {
 	switch code {
 	case SSLRequestCode:
 		// Client wants SSL
-		return c.handleSSLRequest()
+		return code, c.handleSSLRequest()
 
 	case CancelRequestCode:
 		// Cancel request
 		if len(payload) < 12 {
-			return fmt.Errorf("cancel request too short")
+			return 0, fmt.Errorf("cancel request too short")
 		}
 		pid := ReadInt32(payload[4:8])
 		secret := ReadInt32(payload[8:12])
 
 		c.server.cancelConnection(uint64(pid), secret)
-		return io.EOF // Close this connection after processing cancel
+		return 0, io.EOF // Close this connection after processing cancel
 
 	case GSSENCRequestCode:
 		if _, err := c.conn.Write([]byte{'N'}); err != nil {
-			return err
+			return 0, err
 		}
-		return c.handleStartup()
+		return code, nil
 
 	case ProtocolVersionNumber:
 		// Normal startup
-		return c.processStartup(payload[4:])
+		return 0, c.processStartup(payload[4:])
 
 	default:
 		if code>>16 == ProtocolVersionNumber>>16 { // a later minor version
@@ -463,11 +480,11 @@ func (c *Conn) handleStartup() error {
 			buf.WriteInt32(ProtocolVersionNumber)
 			buf.WriteInt32(0) // options that are not known
 			if err := c.writer.WriteMessage(MsgNegotiateProtocol, buf.Bytes()); err != nil {
-				return err
+				return 0, err
 			}
-			return c.processStartup(payload[4:])
+			return 0, c.processStartup(payload[4:])
 		}
-		return fmt.Errorf("unsupported protocol version: %d", code)
+		return 0, fmt.Errorf("unsupported protocol version: %d", code)
 	}
 }
 
@@ -481,8 +498,7 @@ func (c *Conn) handleSSLRequest() error {
 			return fmt.Errorf("failed to send SSL rejection: %w", err)
 		}
 		c.server.logger.Debug("SSL not available, continuing plaintext", "id", c.id)
-		// Client should send another startup message
-		return c.handleStartup()
+		return nil // the client sends another startup message
 	}
 
 	// TLS is configured - send 'S' to indicate we support SSL
@@ -513,8 +529,7 @@ func (c *Conn) handleSSLRequest() error {
 	c.writer = NewMessageWriter(c.bufW)
 	c.tlsActive = true
 
-	// Client should send another startup message over the encrypted connection
-	return c.handleStartup()
+	return nil // the client sends another startup message, encrypted
 }
 
 // IsTLSActive returns whether the connection is using TLS.

@@ -50,7 +50,7 @@ func generateCreateTableDDL(meta *catalog.TableMeta, indexes []*btree.IndexMeta)
 		}
 	}
 	for _, fk := range meta.ForeignKeys {
-		lines = append(lines, "CONSTRAINT "+token.QuoteName(fkName(meta.Name, fk))+" "+foreignKeyDDL(fk.Columns, fk.RefTable, fk.RefColumns, fk.OnDelete, fk.OnUpdate))
+		lines = append(lines, "CONSTRAINT "+token.QuoteName(fkName(meta.Name, fk))+" "+foreignKeyDDL(fk.Columns, "", fk.RefTable, fk.RefColumns, fk.OnDelete, fk.OnUpdate))
 	}
 	ddl := fmt.Sprintf("CREATE TABLE %s (\n  %s\n)", token.QuoteName(meta.Name), strings.Join(lines, ",\n  "))
 	if strings.EqualFold(meta.StorageType, "column") {

@@ -170,6 +170,9 @@ func isInteger(t catalog.DataType) bool {
 // fit rounds a NUMERIC to the scale of its type, and checks that it does not
 // have more digits than allowed. The type's precision and scale are in length.
 func fit(v catalog.Value, t catalog.DataType, length int) (catalog.Value, error) {
+	if t == catalog.TypeInt32 && length == catalog.SmallInt && !v.IsNull && int32(int16(v.Int32)) != v.Int32 {
+		return v, sqlstate.Errorf(sqlstate.NumericOutOfRange, "value %s is out of range for type SMALLINT", v)
+	}
 	if v.IsNull || t != catalog.TypeDecimal || length == 0 {
 		return v, nil
 	}
@@ -191,19 +194,19 @@ func castValue(v catalog.Value, t catalog.DataType, length int) (catalog.Value, 
 		if !ok {
 			return catalog.Value{}, outOfRange(v, t)
 		}
-		return coerceValueMVCC(catalog.NewInt64(n), t)
+		v = catalog.NewInt64(n)
 	case v.Type == catalog.TypeFloat64 && isInteger(t):
 		n := math.RoundToEven(v.Float64)
 		if !(n >= math.MinInt64 && n < math.MaxInt64) {
 			return catalog.Value{}, outOfRange(v, t)
 		}
-		return coerceValueMVCC(catalog.NewInt64(int64(n)), t)
+		v = catalog.NewInt64(int64(n))
 	case v.Type == catalog.TypeBool && isInteger(t):
 		n := int64(0)
 		if v.Bool {
 			n = 1
 		}
-		return coerceValueMVCC(catalog.NewInt64(n), t)
+		v = catalog.NewInt64(n)
 	case isInteger(v.Type) && t == catalog.TypeBool:
 		n, _ := toNumeric(v)
 		return catalog.NewBool(n != 0), nil

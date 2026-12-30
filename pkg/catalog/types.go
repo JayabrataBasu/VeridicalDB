@@ -348,7 +348,7 @@ type Column struct {
 	ID            int
 	Name          string
 	Type          DataType
-	Length        int  // For VARCHAR(n): max length, 0 if unbounded; for NUMERIC, see NumericLength
+	Length        int  // For VARCHAR(n): max length, 0 if unbounded; for NUMERIC, see NumericLength; SmallInt for SMALLINT
 	Unique        bool // Column-level UNIQUE constraint
 	NotNull       bool
 	PrimaryKey    bool

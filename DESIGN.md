@@ -110,11 +110,11 @@ VeridicalDB is a modern, embeddable database engine written in Go. It aims to pr
    ever starts one. Setting `sharding.enabled: true` today configures a
    coordinator that can never successfully connect to anything.
 10. **Privileges** - Every table a statement reads needs SELECT, including those
-    in joins, subqueries, CTEs, `UPDATE ... FROM` and MERGE sources; every table
+    in joins, subqueries, CTEs, `UPDATE ... FROM` and MERGE; so does the target of
+    a change if its columns are used, as in `WHERE`; every table
     it writes needs the matching privilege. ALTER/DROP TABLE, indexes, VACUUM
     and ANALYZE need the table's owner or a superuser. Tables created before
     owners were recorded have none, so only a superuser can alter them.
-    `UPDATE`/`DELETE` do not require SELECT on their own target.
 11. **Background backup/WAL jobs swallow all errors silently** -
     `backup.Archiver`'s `archiveLoop` and `wal.Checkpointer`'s background
     loop both discard the error from their periodic operation

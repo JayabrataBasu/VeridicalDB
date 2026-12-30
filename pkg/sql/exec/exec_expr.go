@@ -133,6 +133,13 @@ func (e *MVCCExecutor) evalExpr(expr ast.Expression, schema *catalog.Schema, row
 			}
 			args[i] = val
 		}
+		if ex.Name == "ARRAY_ITEM" && len(args) == 2 && !args[0].IsNull && schema != nil {
+			if ref, ok := from[0].(*ast.ColumnRef); ok {
+				if col, _ := schema.ColumnByName(ref.Name); col != nil && col.SystemName {
+					return nameCharacter(args[0].Text, args[1])
+				}
+			}
+		}
 		if val, ok, err := e.sessionFunction(ex.Name, args); ok {
 			return val, err
 		}
@@ -628,4 +635,14 @@ func (e *MVCCExecutor) correlateIn(query *ast.SelectStmt, outer *catalog.Schema,
 		}
 	}
 	return result, nil
+}
+
+// nameCharacter returns one character of a name in a system table: they are
+// arrays that count from 0.
+func nameCharacter(name string, index catalog.Value) (catalog.Value, error) {
+	n, err := intArgument(index)
+	if err != nil || n < 0 || n >= int64(len(name)) {
+		return catalog.Null(catalog.TypeText), err
+	}
+	return catalog.NewText(name[n : n+1]), nil
 }

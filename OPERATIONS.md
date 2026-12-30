@@ -62,6 +62,8 @@ ALTER USER app WITH PASSWORD 'a-new-one';
 DROP USER app;
 ```
 
+- `UPDATE`, `DELETE` and `MERGE` also need `SELECT` if they use columns of the table, for
+  instance in `WHERE`.
 - Privileges are per table: `SELECT`, `INSERT`, `UPDATE` and `DELETE`. `GRANT` names
   tables of the current database.
 - `setval` and `ALTER SEQUENCE` need the owner of the sequence or a superuser; everyone can
@@ -175,8 +177,30 @@ It stops at the first thing that VeridicalDB does not have, see "What is missing
 README; change the file or leave that table out. Then drop the database and start again,
 since tables that were created stay.
 
-The opposite, running `pg_dump` against VeridicalDB, does not work. Copy the tables one
-by one with `\copy`.
+The other way, `pg_dump` and `pg_restore` work with VeridicalDB as with PostgreSQL,
+including the custom and directory formats and `-j`:
+
+```bash
+pg_dump -h localhost -U admin shop > shop.sql
+pg_dump -h localhost -U admin -Fc -f shop.dump shop
+pg_restore -h localhost -U admin -d shop2 shop.dump
+```
+
+A dump shows the database as it was at one moment, also while others write to it. It can
+be loaded into VeridicalDB or PostgreSQL. This has been tested with version 18 of the
+tools. What to know:
+
+- The user needs `SELECT` on every table that is dumped.
+- Users are not part of a dump, and `pg_dumpall` does not work. Create the users first, or
+  use `--no-owner --no-privileges`.
+- Partitioned tables come out as ordinary ones, with all their rows.
+- `CHAR(n)` comes out as `VARCHAR(n)`, and parameters of functions without their length.
+- PostgreSQL has no columnar tables or `CREATE FULLTEXT INDEX`: it reports an error for
+  these statements, and makes ordinary tables of columnar ones. So do not use
+  `ON_ERROR_STOP` if you have any.
+
+A dump holds only what was there when it was made. The backups below can go back to any
+point in time.
 
 ---
 

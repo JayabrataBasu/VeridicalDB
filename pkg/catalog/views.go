@@ -109,3 +109,34 @@ func (c *catalogState) replaceViews(views map[string]*View) error {
 	}
 	return nil
 }
+
+// Disown clears a user's ownership of views and sequences in all databases, so
+// that a later user of the same name does not acquire it.
+func (c *Catalog) Disown(user string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	views, sequences := maps.Clone(c.views), maps.Clone(c.sequences)
+	changed := false
+	for key, v := range views {
+		if v.Owner == user {
+			free := *v
+			free.Owner, views[key], changed = "", &free, true
+		}
+	}
+	for key, s := range sequences {
+		if s.Owner == user {
+			free := *s
+			free.Owner, sequences[key], changed = "", &free, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	oldViews, oldSequences := c.views, c.sequences
+	c.views, c.sequences = views, sequences
+	if err := c.replace(c.tables); err != nil {
+		c.views, c.sequences = oldViews, oldSequences
+		return err
+	}
+	return nil
+}

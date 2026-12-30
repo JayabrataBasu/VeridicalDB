@@ -290,7 +290,7 @@ func (w *tableWriter) check(values []catalog.Value) error {
 		return err
 	}
 	for i, col := range w.meta.Columns {
-		if col.Type == catalog.TypeDecimal {
+		if col.Type == catalog.TypeDecimal || col.Type == catalog.TypeInt32 {
 			v, err := fit(values[i], col.Type, col.Length)
 			if err != nil {
 				return fmt.Errorf("column %s: %w", col.Name, err)

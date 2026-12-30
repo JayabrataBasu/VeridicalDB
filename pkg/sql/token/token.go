@@ -662,7 +662,7 @@ func (t TokenType) IsKeyword() bool { return keywordNames[t] != "" }
 func QuoteName(name string) string {
 	plain := name != "" && LookupKeyword(name) == TOKEN_IDENT
 	for i, r := range name {
-		letter := r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		letter := r == '_' || r >= 'a' && r <= 'z' // PostgreSQL makes others lower case
 		plain = plain && (letter || i > 0 && r >= '0' && r <= '9')
 	}
 	if plain {

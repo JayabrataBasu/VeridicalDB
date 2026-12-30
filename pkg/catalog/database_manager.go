@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/storage"
 )
 
@@ -298,4 +299,22 @@ func (dm *DatabaseManager) GetDatabasePath(dbName string) (string, error) {
 // RootPath returns the root data directory.
 func (dm *DatabaseManager) RootPath() string {
 	return dm.rootPath
+}
+
+// SetOwner changes the owner of a database.
+func (dm *DatabaseManager) SetOwner(name, owner string) error {
+	dm.mu.Lock()
+	defer dm.mu.Unlock()
+	db, ok := dm.databases[name]
+	if !ok {
+		return sqlstate.Errorf("3D000", "database %q does not exist", name)
+	}
+	changed := *db
+	changed.Owner = owner
+	dm.databases[name] = &changed
+	if err := dm.save(); err != nil {
+		dm.databases[name] = db
+		return err
+	}
+	return nil
 }

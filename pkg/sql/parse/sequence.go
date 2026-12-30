@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/ast"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 )
@@ -37,7 +38,7 @@ func (p *Parser) parseSequenceOptions() (o ast.SequenceOptions, err error) {
 			_, err = p.parseTableName()
 		case "AS":
 			t, typeErr := p.parseType()
-			o.Type, err = t.dataType, typeErr
+			o.Type, o.Small, err = t.dataType, t.length == catalog.SmallInt, typeErr
 		case "START":
 			if p.curTokenIs(token.TOKEN_WITH) {
 				p.nextToken()
@@ -134,6 +135,10 @@ func (p *Parser) parseAlterSequence() (ast.Statement, error) {
 	}
 	if stmt.Name, err = p.parseTableName(); err != nil {
 		return nil, err
+	}
+	if p.is("OWNER") {
+		owner := &ast.AlterOwnerStmt{Kind: "SEQUENCE", Name: stmt.Name}
+		return owner, p.parseOwnerTo(owner)
 	}
 	stmt.Options, err = p.parseSequenceOptions()
 	return stmt, err

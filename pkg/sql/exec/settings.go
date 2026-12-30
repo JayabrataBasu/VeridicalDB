@@ -62,7 +62,10 @@ func writes(stmt ast.Statement) bool {
 	switch stmt := stmt.(type) {
 	case *ast.SelectStmt:
 		return stmt.Lock != nil
-	case *ast.UnionStmt, *ast.ShowStmt, *ast.ShowProceduresStmt, *ast.ShowFunctionsStmt,
+	case *ast.DeclareCursorStmt:
+		return writes(stmt.Query)
+	case *ast.FetchStmt, *ast.CloseCursorStmt, *ast.LockTableStmt,
+		*ast.UnionStmt, *ast.ShowStmt, *ast.ShowProceduresStmt, *ast.ShowFunctionsStmt,
 		*ast.PrepareStmt, *ast.ExecuteStmt, *ast.DeallocateStmt, *ast.UseDatabaseStmt:
 		return false
 	case *ast.ExplainStmt:
@@ -125,6 +128,9 @@ func settingNames() []string { return slices.Sorted(maps.Keys(knownSettings)) }
 func (s *Session) handleSet(stmt *ast.SetStmt) (*Result, error) {
 	if stmt.Name == "constraints" {
 		return &Result{Message: "SET CONSTRAINTS"}, nil
+	}
+	if stmt.Name == "transaction_snapshot" {
+		return s.importSnapshot(stmt.Value)
 	}
 	if stmt.Reset {
 		if stmt.Name == "all" {
@@ -201,6 +207,11 @@ func (s *Session) set(name, value string) error {
 			s.readOnly = isOn(value)
 		}
 		return nil
+	case "default_table_access_method":
+		if lower != "heap" && lower != "column" {
+			return sqlstate.Errorf(sqlstate.UndefinedObject, "access method %q does not exist: there are heap and column", value)
+		}
+		value = lower
 	case "lock_timeout":
 		if _, err := parseTimeout(value); err != nil {
 			return err
