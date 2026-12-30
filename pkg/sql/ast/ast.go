@@ -152,6 +152,7 @@ type InsertStmt struct {
 // SequenceOptions are what CREATE and ALTER SEQUENCE say.
 type SequenceOptions struct {
 	Type                       catalog.DataType // or TypeUnknown
+	Small                      bool             // the type is SMALLINT
 	Start, Increment, Min, Max *int64
 	NoMin, NoMax               bool
 	Cycle                      *bool
@@ -254,7 +255,7 @@ func (s *SelectStmt) statementNode() {}
 // ReturnsSet reports whether a function returns rows instead of a value.
 func ReturnsSet(function string) bool {
 	switch function {
-	case "UNNEST", "GENERATE_SERIES", "GENERATE_SUBSCRIPTS":
+	case "UNNEST", "GENERATE_SERIES", "GENERATE_SUBSCRIPTS", "PG_OPTIONS_TO_TABLE":
 		return true
 	}
 	return false
@@ -474,7 +475,8 @@ func (s *SetStmt) statementNode() {}
 
 // AlterTableStmt represents ALTER TABLE statement.
 type AlterTableStmt struct {
-	TableName string
+	TableName   string
+	TableExists bool // only if there is such a table: IF EXISTS in front of its name
 	// Action is "ADD COLUMN", "DROP COLUMN", "RENAME TO", "RENAME COLUMN",
 	// "ADD CONSTRAINT", "DROP CONSTRAINT", "SET NOT NULL", "DROP NOT NULL",
 	// "SET DEFAULT", "DROP DEFAULT" or "SET TYPE".
@@ -760,8 +762,49 @@ type WithClause struct {
 	Recursive bool  // WITH RECURSIVE (applies to all CTEs)
 }
 
+// DeclareCursorStmt is DECLARE name CURSOR FOR query.
+type DeclareCursorStmt struct {
+	Name  string
+	Hold  bool // it lives on after the transaction
+	Query *SelectStmt
+}
+
+func (s *DeclareCursorStmt) statementNode() {}
+
+// FetchStmt is FETCH: the next rows of a cursor.
+type FetchStmt struct {
+	Name  string
+	Count int64 // or -1 for all
+}
+
+func (s *FetchStmt) statementNode() {}
+
+// CloseCursorStmt is CLOSE.
+type CloseCursorStmt struct{ Name string } // no name: all
+
+func (s *CloseCursorStmt) statementNode() {}
+
+// LockTableStmt is LOCK TABLE.
+type LockTableStmt struct {
+	Tables []string
+	Mode   string // such as "ACCESS SHARE"
+}
+
+func (s *LockTableStmt) statementNode() {}
+
+// AlterOwnerStmt is ALTER ... OWNER TO.
+type AlterOwnerStmt struct {
+	IfExists bool
+	Kind     string // TABLE, for any relation, VIEW, SEQUENCE, FUNCTION, PROCEDURE or DATABASE
+	Name     string
+	Owner    string // or "" for the current user
+}
+
+func (s *AlterOwnerStmt) statementNode() {}
+
 // PrepareStmt represents PREPARE statement.
 type PrepareStmt struct {
+	Types     []catalog.DataType // of the parameters, as far as given
 	Name      string
 	Statement Statement
 }
@@ -1134,6 +1177,7 @@ type Routine struct {
 	IfNotExists bool
 	OrReplace   bool
 	Strict      bool // the result is NULL if an argument is
+	Void        bool // a function that RETURNS void
 }
 
 // CreateProcedureStmt represents CREATE PROCEDURE statement.

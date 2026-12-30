@@ -130,6 +130,11 @@ func (e *MVCCExecutor) executeCreate(stmt *ast.CreateTableStmt) (*Result, error)
 	if storageType == "" {
 		storageType = "row"
 	}
+	if storageType == "row" && e.session != nil {
+		if method, _ := e.session.Setting("default_table_access_method"); strings.EqualFold(method, "column") {
+			storageType = "column"
+		}
+	}
 	partSpec := convertPartitionSpec(stmt.PartitionSpec)
 	if partSpec != nil && positions(meta, partSpec.Columns) == nil {
 		return nil, sqlstate.Errorf(sqlstate.UndefinedColumn, "unknown column in PARTITION BY: %s", strings.Join(partSpec.Columns, ", "))
@@ -361,6 +366,11 @@ func (e *MVCCExecutor) executeDrop(stmt *ast.DropTableStmt) (*Result, error) {
 // executeAlter handles ALTER TABLE statements. Several actions are done one
 // after the other; if one fails, those before it stay.
 func (e *MVCCExecutor) executeAlter(stmt *ast.AlterTableStmt) (result *Result, err error) {
+	if stmt.TableExists {
+		if _, err := e.mtm.Catalog().GetTable(stmt.TableName); err != nil {
+			return &Result{Message: fmt.Sprintf("Table %q does not exist (IF EXISTS specified).", stmt.TableName)}, nil
+		}
+	}
 	for ; stmt != nil && err == nil; stmt = stmt.Then {
 		result, err = e.alterTable(stmt)
 	}

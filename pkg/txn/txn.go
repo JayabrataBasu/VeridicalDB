@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"maps"
 	"sync"
 	"time"
 )
@@ -64,6 +65,8 @@ type Transaction struct {
 
 	done  chan struct{} // closed at the end
 	locks []RowID       // rows locked, guarded by the Manager's mu
+
+	exported *Snapshot // see Export; guarded by the Manager's mu
 
 	// mu protects State changes
 	mu sync.RWMutex
@@ -364,6 +367,34 @@ func (m *Manager) Refresh(tx *Transaction) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tx.Snapshot = m.snapshot(tx.ID)
+}
+
+// Export lets other transactions see what tx sees now, except for its own
+// changes, for as long as it runs. Its snapshot must not change after that.
+func (m *Manager) Export(tx *Transaction) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	shared := *tx.Snapshot
+	shared.InProgress = maps.Clone(shared.InProgress)
+	if shared.InProgress == nil {
+		shared.InProgress = make(map[TxID]struct{})
+	}
+	shared.InProgress[tx.ID] = struct{}{}
+	shared.XMin = min(shared.XMin, tx.ID)
+	tx.exported = &shared
+}
+
+// Import makes tx see what an exporting transaction does. It returns false if
+// that one is over, since the rows may be gone by now, or exported nothing.
+func (m *Manager) Import(tx *Transaction, from TxID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exporter := m.active[from]
+	if exporter == nil || exporter.exported == nil {
+		return false
+	}
+	tx.Snapshot = exporter.exported
+	return true
 }
 
 // Wait waits until a transaction ends. self is the transaction that waits, or

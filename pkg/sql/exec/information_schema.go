@@ -62,6 +62,9 @@ func systemColumns(name, columns string, rows func(e *MVCCExecutor) [][]any) {
 		}
 		cols = append(cols, col)
 	}
+	if strings.HasPrefix(name, "pg_catalog.") {
+		cols = append(cols, catalog.Column{Name: "tableoid", Type: catalog.TypeInt64})
+	}
 	systemTables[name] = &systemTable{meta: &catalog.TableMeta{Name: name, Columns: cols, Schema: catalog.NewSchema(cols)}, rows: rows}
 }
 
@@ -95,6 +98,12 @@ func (e *MVCCExecutor) virtualRows(name string) ([][]catalog.Value, error) {
 		row := make([]catalog.Value, len(t.meta.Columns))
 		for i, col := range t.meta.Columns {
 			row[i] = catalog.Null(col.Type)
+			if col.Name == "tableoid" {
+				if _, base, _ := strings.Cut(t.meta.Name, "."); systemOIDs[base] != 0 {
+					row[i] = catalog.NewInt64(systemOIDs[base])
+				}
+				continue
+			}
 			if i >= len(cells) {
 				continue
 			}
@@ -129,10 +138,6 @@ func objectOID(kind, name string) int {
 	_, _ = h.Write([]byte(kind + "\x00" + name))
 	return 1<<30 | int(h.Sum32()&(1<<30-1))
 }
-
-// OIDs of system tables that clients compare with, as in PostgreSQL.
-var systemOIDs = map[string]int64{"pg_type": 1247, "pg_attribute": 1249, "pg_proc": 1255, "pg_class": 1259, "pg_database": 1262,
-	"pg_attrdef": 2604, "pg_constraint": 2606, "pg_index": 2610, "pg_namespace": 2615}
 
 // unqualified returns the last part of a name such as "database"."public"."x" as
 // far as the parts before are the ones expected.
@@ -218,6 +223,9 @@ func tableOID(t *catalog.TableMeta) int { return 16384 + t.ID }
 func typeOID(col catalog.Column) (oid, size int) {
 	switch col.Type {
 	case catalog.TypeInt32:
+		if col.Length == catalog.SmallInt {
+			return 21, 2
+		}
 		return 23, 4
 	case catalog.TypeInt64:
 		return 20, 8
@@ -275,6 +283,8 @@ var pgTypes = []struct {
 	{1700, "numeric", "numeric", -1, "N", 1231},
 	{2950, "uuid", "uuid", 16, "U", 2951},
 	{3802, "jsonb", "jsonb", -1, "U", 3807},
+	{oidVoid, "void", "void", 4, "P", 0},
+	{oidTrigger, "trigger", "trigger", 4, "P", 0},
 }
 
 // findType returns the OID of a type, given its name or its OID, or 0.
@@ -316,6 +326,14 @@ func formatType(oid, modifier string) string {
 		}
 	}
 	return "???"
+}
+
+// typeStorage says how values are stored if they are long.
+func typeStorage(size int) string {
+	if size > 0 {
+		return "p"
+	}
+	return "x"
 }
 
 func sqlTypeName(col catalog.Column) string {
@@ -402,7 +420,7 @@ func (e *MVCCExecutor) constraints(meta *catalog.TableMeta) []constraint {
 				c.parentKey = k.name
 			}
 		}
-		c.definition = foreignKeyDDL(columnNames(meta, own), parent.Name, columnNames(parent, theirs), fk.OnDelete, fk.OnUpdate)
+		c.definition = foreignKeyDDL(columnNames(meta, own), e.schemaPrefix(), parent.Name, columnNames(parent, theirs), fk.OnDelete, fk.OnUpdate)
 		add(c)
 	}
 	for _, col := range meta.Columns {
@@ -419,8 +437,8 @@ func (e *MVCCExecutor) constraints(meta *catalog.TableMeta) []constraint {
 	return list
 }
 
-func foreignKeyDDL(columns []string, table string, refColumns []string, onDelete, onUpdate string) string {
-	ddl := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s", quoteNames(columns), token.QuoteName(table))
+func foreignKeyDDL(columns []string, schema, table string, refColumns []string, onDelete, onUpdate string) string {
+	ddl := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s%s", quoteNames(columns), schema, token.QuoteName(table))
 	if len(refColumns) > 0 {
 		ddl += "(" + quoteNames(refColumns) + ")"
 	}
@@ -450,6 +468,9 @@ func (e *MVCCExecutor) definition(function, id string) string {
 	for _, meta := range e.tables() {
 		for _, c := range e.constraints(meta) {
 			if c.oid == oid {
+				if c.kind == "c" {
+					return "CHECK (" + e.withSchema(strings.TrimSuffix(strings.TrimPrefix(c.definition, "CHECK ("), ")")) + ")"
+				}
 				return c.definition
 			}
 		}
@@ -458,10 +479,15 @@ func (e *MVCCExecutor) definition(function, id string) string {
 				return indexDDL(idx, meta.Name)
 			}
 		}
+		for _, idx := range e.textIndexes(meta) {
+			if textIndexOID(idx) == oid {
+				return textIndexDDL(idx, meta.Name)
+			}
+		}
 	}
 	for _, v := range e.mtm.Catalog().ListViews() {
 		if viewOID(v) == oid || strings.EqualFold(v.Name, id) {
-			return v.Query
+			return e.viewDefinition(v)
 		}
 	}
 	return ""
@@ -534,7 +560,7 @@ func (e *MVCCExecutor) users() ([]string, func(string) bool) {
 
 // userOID returns the OID of the owner of a table.
 func (e *MVCCExecutor) userOID(name string) int {
-	if name == "" || name == e.userName() {
+	if name = e.ownerOf(name); name == e.userName() {
 		return oidOwner
 	}
 	return objectOID("user", name)
@@ -578,6 +604,9 @@ func init() {
 			switch col.Type {
 			case catalog.TypeInt32:
 				precision, scale = 32, 0
+				if col.Length == catalog.SmallInt {
+					precision = 16
+				}
 			case catalog.TypeInt64:
 				precision, scale = 64, 0
 			case catalog.TypeFloat64:
@@ -702,54 +731,69 @@ func init() {
 	information("triggers", "trigger_catalog, trigger_schema, trigger_name, event_manipulation, event_object_schema, event_object_table, action_timing", nil)
 
 	pg("pg_namespace", "oid oid, nspname, nspowner oid, nspacl", func(*MVCCExecutor) [][]any {
-		return [][]any{{oidPgCatalog, "pg_catalog", oidOwner}, {oidPublic, infoSchema, oidOwner}, {oidInfoSchema, "information_schema", oidOwner}}
+		return [][]any{{oidPgCatalog, "pg_catalog", oidOwner}, {oidPublic, infoSchema, oidDatabaseOwner, "{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}"}, {oidInfoSchema, "information_schema", oidOwner}}
 	})
 	pg("pg_class", `oid oid, relname, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid,
 		relpages int, reltuples float, relallvisible int, reltoastrelid oid, relhasindex bool, relisshared bool, relpersistence, relkind, relnatts int,
 		relchecks int, relhasrules bool, relhastriggers bool, relhassubclass bool, relrowsecurity bool, relforcerowsecurity bool, relispopulated bool,
-		relreplident, relispartition bool, relrewrite oid, relacl, reloptions, relpartbound`, func(e *MVCCExecutor) (rows [][]any) {
-		add := func(oid int, name, kind string, owner, am, columns, checks int, indexed, rules bool) {
+		relreplident, relispartition bool, relrewrite oid, relacl, reloptions, relpartbound, relfrozenxid int, relminmxid int, relallfrozen int`, func(e *MVCCExecutor) (rows [][]any) {
+		add := func(oid int, name, kind string, owner, am, columns, checks int, indexed, rules bool, acl any, triggers bool) {
 			rows = append(rows, []any{oid, name, oidPublic, 0, 0, owner, am, oid, 0, 0, -1.0, 0, 0, indexed, false, "p", kind, columns,
-				checks, rules, false, false, false, false, true, "d", false, 0})
+				checks, rules, triggers, false, false, false, true, "d", false, 0, acl, nil, nil, 0, 0, 0})
 		}
+		triggers := make(map[int]bool)
+		e.eachTrigger(func(t *catalog.TableMeta, _ *catalog.TriggerMeta) { triggers[t.ID] = true })
 		for _, t := range e.tables() {
 			checks := 0
 			for _, col := range t.Columns {
 				checks += len(col.Checks)
 			}
 			indexes := e.tableIndexes(t)
-			add(tableOID(t), t.Name, "r", e.userOID(t.Owner), 2, len(t.Columns), checks, len(indexes) > 0, false)
+			am := 2
+			if t.StorageType == "column" {
+				am = oidColumnStore
+			}
+			add(tableOID(t), t.Name, "r", e.userOID(t.Owner), am, len(t.Columns), checks, len(indexes) > 0, false, e.tableACL(t), triggers[t.ID])
+			for _, idx := range e.textIndexes(t) {
+				_, name := catalog.SplitQualified(idx.Name)
+				add(textIndexOID(idx), name, "i", e.userOID(t.Owner), oidGIN, len(idx.Columns), 0, false, false, nil, false)
+			}
 			for _, idx := range indexes {
 				_, name := catalog.SplitQualified(idx.Name)
-				add(indexOID(idx), name, "i", e.userOID(t.Owner), 403, len(idx.Columns), 0, false, false)
+				add(indexOID(idx), name, "i", e.userOID(t.Owner), 403, len(idx.Columns), 0, false, false, nil, false)
 			}
 		}
-		for _, s := range e.mtm.Catalog().ListSequences() {
-			add(16384+s.ID, s.Name, "S", e.userOID(s.Owner), 0, 3, 0, false, false)
+		for _, s := range e.sequences() {
+			add(sequenceOID(e.mtm.Catalog().Database(), s), s.Name, "S", e.userOID(s.Owner), 0, 3, 0, false, false, nil, false)
 		}
 		for _, v := range e.mtm.Catalog().ListViews() {
-			add(viewOID(v), v.Name, "v", e.userOID(v.Owner), 0, len(e.viewColumns(v.Name)), 0, false, true)
+			add(viewOID(v), v.Name, "v", e.userOID(v.Owner), 0, len(e.viewColumns(v.Name)), 0, false, true, nil, false)
 		}
 		return rows
 	})
 	pg("pg_attribute", `attrelid oid, attname, atttypid oid, attstattarget int, attlen int, attnum int, attndims int, atttypmod int, attnotnull bool,
 		atthasdef bool, atthasmissing bool, attidentity, attgenerated, attisdropped bool, attislocal bool, attinhcount int, attcollation oid,
-		attstorage, attcompression, attacl, attoptions, attfdwoptions`, func(e *MVCCExecutor) (rows [][]any) {
+		attstorage, attcompression, attacl, attoptions, attfdwoptions, attmissingval, attalign`, func(e *MVCCExecutor) (rows [][]any) {
 		add := func(table, i int, col catalog.Column) {
 			oid, size := typeOID(col)
 			mod, identity := -1, ""
-			if col.Length > 0 {
+			if col.Length > 0 && !isInteger(col.Type) {
 				mod = col.Length + 4
 			}
 			if col.AutoIncrement {
 				identity = "d"
 			}
 			rows = append(rows, []any{table, col.Name, oid, -1, size, i + 1, 0, mod, col.NotNull || col.PrimaryKey,
-				defaultSQL(col) != "", false, identity, "", false, true, 0, 0, "p", ""})
+				defaultSQL(col) != "", false, identity, "", false, true, 0, 0, typeStorage(size), "", nil, nil, nil, nil, "i"})
 		}
 		for _, t := range e.tables() {
 			for i, col := range t.Columns {
 				add(tableOID(t), i, col)
+			}
+			for _, idx := range e.textIndexes(t) {
+				for i, c := range positions(t, idx.Columns) {
+					add(textIndexOID(idx), i, catalog.Column{Name: t.Columns[c].Name, Type: t.Columns[c].Type, Length: t.Columns[c].Length})
+				}
 			}
 			for _, idx := range e.tableIndexes(t) {
 				for i, c := range positions(t, idx.Columns) {
@@ -767,8 +811,8 @@ func init() {
 	pg("pg_attrdef", "oid oid, adrelid oid, adnum int, adbin", func(e *MVCCExecutor) (rows [][]any) {
 		for _, t := range e.tables() {
 			for i, col := range t.Columns {
-				if def := defaultSQL(col); def != "" {
-					rows = append(rows, []any{objectOID("default", t.QualifiedName()+"."+col.Name), tableOID(t), i + 1, def})
+				if defaultSQL(col) != "" {
+					rows = append(rows, []any{defaultOID(t, col), tableOID(t), i + 1, e.defaultDefinition(col)})
 				}
 			}
 		}
@@ -776,14 +820,18 @@ func init() {
 	})
 	pg("pg_type", `oid oid, typname, typnamespace oid, typowner oid, typlen int, typbyval bool, typtype, typcategory, typispreferred bool, typisdefined bool,
 		typdelim, typrelid oid, typelem oid, typarray oid, typinput, typoutput, typreceive, typsend, typnotnull bool, typbasetype oid, typtypmod int,
-		typndims int, typcollation oid, typdefault, typsubscript`, func(*MVCCExecutor) (rows [][]any) {
+		typndims int, typcollation oid, typdefault, typsubscript, typstorage, typalign, typacl, typmodin, typmodout, typanalyze, typdefaultbin`, func(*MVCCExecutor) (rows [][]any) {
 		add := func(oid int, name string, size int, category string, elem, array int) {
 			in := name
 			if elem != 0 {
 				in = "array_"
 			}
-			rows = append(rows, []any{oid, name, oidPgCatalog, oidOwner, size, size > 0 && size <= 8, "b", category, false, true, ",", 0, elem, array,
-				in + "in", in + "out", in + "recv", in + "send", false, 0, -1, 0, 0})
+			kind := "b"
+			if category == "P" {
+				kind = "p"
+			}
+			rows = append(rows, []any{oid, name, oidPgCatalog, oidOwner, size, size > 0 && size <= 8, kind, category, false, true, ",", 0, elem, array,
+				in + "in", in + "out", in + "recv", in + "send", false, 0, -1, 0, 0, nil, "-", typeStorage(size), "i", nil, "-", "-", "-"})
 		}
 		for _, t := range pgTypes {
 			add(t.oid, t.name, t.size, t.category, 0, t.array)
@@ -801,6 +849,12 @@ func init() {
 				columns := positions(t, idx.Columns)
 				zeros := strings.TrimSuffix(strings.Repeat("0 ", len(columns)), " ")
 				rows = append(rows, []any{indexOID(idx), tableOID(t), len(columns), len(columns), idx.Unique, false, idx.Constraint && sameSet(columns, primaryKey(t)),
+					false, true, false, true, false, true, true, false, numbers(columns, "%s", " "), zeros, zeros, zeros})
+			}
+			for _, idx := range e.textIndexes(t) {
+				columns := positions(t, idx.Columns)
+				zeros := strings.TrimSuffix(strings.Repeat("0 ", len(columns)), " ")
+				rows = append(rows, []any{textIndexOID(idx), tableOID(t), len(columns), len(columns), false, false, false,
 					false, true, false, true, false, true, true, false, numbers(columns, "%s", " "), zeros, zeros, zeros})
 			}
 		}
@@ -832,9 +886,15 @@ func init() {
 		return rows
 	})
 	pg("pg_database", `oid oid, datname, datdba oid, encoding int, datlocprovider, datcollate, datctype, daticulocale, datistemplate bool, datallowconn bool,
-		datconnlimit int, dattablespace oid, datacl`, func(e *MVCCExecutor) (rows [][]any) {
+		datconnlimit int, dattablespace oid, datacl, datfrozenxid int, datminmxid int, datcollversion, daticurules`, func(e *MVCCExecutor) (rows [][]any) {
 		for _, name := range e.databases() {
-			rows = append(rows, []any{objectOID("database", name), name, oidOwner, 6, "c", "C", "C", nil, false, true, -1, 1663})
+			owner := ""
+			if e.session != nil && e.session.dbMgr != nil {
+				if info, err := e.session.dbMgr.GetDatabase(name); err == nil {
+					owner = info.Owner
+				}
+			}
+			rows = append(rows, []any{objectOID("database", name), name, e.userOID(owner), 6, "c", "C", "C", nil, false, true, -1, 1663, nil, 0, 0})
 		}
 		return rows
 	})
@@ -848,7 +908,9 @@ func init() {
 	}
 	const roleColumns = `oid oid, rolname, rolsuper bool, rolinherit bool, rolcreaterole bool, rolcreatedb bool, rolcanlogin bool, rolreplication bool,
 		rolconnlimit int, rolvaliduntil, rolbypassrls bool, rolconfig`
-	pg("pg_roles", roleColumns, roles)
+	pg("pg_roles", roleColumns, func(e *MVCCExecutor) [][]any {
+		return append(roles(e), []any{oidDatabaseOwner, "pg_database_owner", false, true, false, false, false, false, -1, nil, false})
+	})
 	pg("pg_authid", roleColumns, roles)
 	pg("pg_user", "usename, usesysid oid, usecreatedb bool, usesuper bool", func(e *MVCCExecutor) (rows [][]any) {
 		names, super := e.users()
@@ -859,13 +921,13 @@ func init() {
 	})
 	pg("pg_tables", "schemaname, tablename, tableowner, tablespace, hasindexes bool, hasrules bool, hastriggers bool, rowsecurity bool", func(e *MVCCExecutor) (rows [][]any) {
 		for _, t := range e.tables() {
-			rows = append(rows, []any{infoSchema, t.Name, cmp.Or(t.Owner, e.userName()), nil, len(e.tableIndexes(t)) > 0, false, false, false})
+			rows = append(rows, []any{infoSchema, t.Name, e.ownerOf(t.Owner), nil, len(e.tableIndexes(t)) > 0, false, false, false})
 		}
 		return rows
 	})
 	pg("pg_views", "schemaname, viewname, viewowner, definition", func(e *MVCCExecutor) (rows [][]any) {
 		for _, v := range e.mtm.Catalog().ListViews() {
-			rows = append(rows, []any{infoSchema, v.Name, cmp.Or(v.Owner, e.userName()), v.Query})
+			rows = append(rows, []any{infoSchema, v.Name, e.ownerOf(v.Owner), e.viewDefinition(v)})
 		}
 		return rows
 	})
@@ -874,6 +936,10 @@ func init() {
 			for _, idx := range e.tableIndexes(t) {
 				_, name := catalog.SplitQualified(idx.Name)
 				rows = append(rows, []any{infoSchema, t.Name, name, nil, indexDDL(idx, t.Name)})
+			}
+			for _, idx := range e.textIndexes(t) {
+				_, name := catalog.SplitQualified(idx.Name)
+				rows = append(rows, []any{infoSchema, t.Name, name, nil, textIndexDDL(idx, t.Name)})
 			}
 		}
 		return rows
@@ -889,35 +955,53 @@ func init() {
 		return rows
 	})
 	pg("pg_am", "oid oid, amname, amhandler, amtype", func(*MVCCExecutor) [][]any {
-		return [][]any{{2, "heap", "heap_tableam_handler", "t"}, {403, "btree", "bthandler", "i"}}
+		return [][]any{{2, "heap", "heap_tableam_handler", "t"}, {oidColumnStore, "column", "-", "t"}, {oidGIN, "gin", "ginhandler", "i"}, {403, "btree", "bthandler", "i"}}
 	})
-	pg("pg_collation", "oid oid, collname, collnamespace oid, collprovider, collisdeterministic bool, collencoding int, collcollate, collctype", func(*MVCCExecutor) [][]any {
-		return [][]any{{950, "C", oidPgCatalog, "c", true, -1, "C", "C"}}
+	pg("pg_collation", "oid oid, collname, collnamespace oid, collprovider, collisdeterministic bool, collencoding int, collcollate, collctype, collowner oid, collversion", func(*MVCCExecutor) [][]any {
+		return [][]any{{950, "C", oidPgCatalog, "c", true, -1, "C", "C", oidOwner}}
 	})
+	pg("pg_sequence", "seqrelid oid, seqtypid oid, seqstart oid, seqincrement oid, seqmax oid, seqmin oid, seqcache oid, seqcycle bool", func(e *MVCCExecutor) (rows [][]any) {
+		for _, s := range e.sequences() {
+			rows = append(rows, []any{sequenceOID(e.mtm.Catalog().Database(), s), int(findType(s.Type)), int(s.Start), int(s.Increment), int(s.Max), int(s.Min), 1, s.Cycle})
+		}
+		return rows
+	})
+	pg("pg_sequences", "schemaname, sequencename, sequenceowner, data_type, start_value oid, min_value oid, max_value oid, increment_by oid, cycle bool, cache_size oid, last_value oid", func(e *MVCCExecutor) (rows [][]any) {
+		for _, s := range e.sequences() {
+			var last any
+			if row, ok, err := e.sequenceRow(s.Name); ok && err == nil && row[2].Bool {
+				last = int(row[0].Int64)
+			}
+			rows = append(rows, []any{infoSchema, s.Name, e.ownerOf(s.Owner), s.Type, int(s.Start), int(s.Min), int(s.Max), int(s.Increment), s.Cycle, 1, last})
+		}
+		return rows
+	})
+	pg("pg_language", "oid oid, lanname, lanowner oid, lanispl bool, lanpltrusted bool, lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl", func(*MVCCExecutor) [][]any {
+		return [][]any{{oidSQL, "sql", oidOwner, false, true, 0, 0, 0}, {oidPLpgSQL, "plpgsql", oidOwner, true, true, 0, 0, 0}}
+	})
+	pg("pg_proc", `oid oid, proname, pronamespace oid, proowner oid, prolang oid, procost float, prorows float, provariadic oid, prosupport, prokind,
+		prosecdef bool, proleakproof bool, proisstrict bool, proretset bool, provolatile, proparallel, pronargs int, pronargdefaults int, prorettype oid,
+		proargtypes vector, proallargtypes, proargmodes, proargnames, proargdefaults, protrftypes, prosrc, probin, prosqlbody, proconfig, proacl`, (*MVCCExecutor).procRows)
+	pg("pg_trigger", `oid oid, tgrelid oid, tgparentid oid, tgname, tgfoid oid, tgtype int, tgenabled, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid,
+		tgconstraint oid, tgdeferrable bool, tginitdeferred bool, tgnargs int, tgattr vector, tgargs, tgqual, tgoldtable, tgnewtable`, (*MVCCExecutor).triggerRows)
+	pg("pg_rewrite", "oid oid, rulename, ev_class oid, ev_type, ev_enabled, is_instead bool, ev_qual, ev_action", func(e *MVCCExecutor) (rows [][]any) {
+		for _, v := range e.mtm.Catalog().ListViews() {
+			rows = append(rows, []any{ruleOID(v), "_RETURN", viewOID(v), "1", "O", true})
+		}
+		return rows
+	})
+	pg("pg_depend", "classid oid, objid oid, objsubid int, refclassid oid, refobjid oid, refobjsubid int, deptype", (*MVCCExecutor).dependencies)
+	pg("pg_tablespace", "oid oid, spcname, spcowner oid, spcacl, spcoptions", func(*MVCCExecutor) [][]any {
+		return [][]any{{1663, "pg_default", oidOwner}, {1664, "pg_global", oidOwner}}
+	})
+	pg("pg_description", "objoid oid, classoid oid, objsubid int, description", func(*MVCCExecutor) [][]any {
+		return [][]any{{oidPublic, int(systemOIDs["pg_namespace"]), 0, "standard public schema"}} // pg_dump expects it
+	})
+	for _, t := range emptySystemTables {
+		pg(t[0], t[1], nil)
+	}
 	// Things that there are none of, but that tools look for.
-	pg("pg_description", "objoid oid, classoid oid, objsubid int, description", nil)
-	pg("pg_shdescription", "objoid oid, classoid oid, description", nil)
-	pg("pg_enum", "oid oid, enumtypid oid, enumsortorder float, enumlabel", nil)
-	pg("pg_range", "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid", nil)
-	pg("pg_inherits", "inhrelid oid, inhparent oid, inhseqno int, inhdetachpending bool", nil)
-	pg("pg_partitioned_table", "partrelid oid, partstrat, partnatts int", nil)
 	pg("pg_matviews", "schemaname, matviewname, matviewowner, tablespace, hasindexes bool, ispopulated bool, definition", nil)
-	pg("pg_sequences", "schemaname, sequencename, sequenceowner, last_value oid", nil)
-	pg("pg_sequence", "seqrelid oid, seqtypid oid, seqstart oid, seqincrement oid, seqmax oid, seqmin oid, seqcache oid, seqcycle bool", nil)
-	pg("pg_extension", "oid oid, extname, extowner oid, extnamespace oid, extversion", nil)
-	pg("pg_proc", "oid oid, proname, pronamespace oid, proowner oid, prokind, prorettype oid, proargtypes, pronargs int, prosrc", nil)
-	pg("pg_trigger", "oid oid, tgrelid oid, tgname, tgfoid oid, tgtype int, tgenabled, tgisinternal bool, tgconstraint oid, tgparentid oid", nil)
-	pg("pg_rewrite", "oid oid, rulename, ev_class oid, ev_type, ev_enabled, is_instead bool", nil)
-	pg("pg_policy", "oid oid, polname, polrelid oid, polcmd, polpermissive bool, polroles, polqual, polwithcheck", nil)
-	pg("pg_depend", "classid oid, objid oid, objsubid int, refclassid oid, refobjid oid, refobjsubid int, deptype", nil)
-	pg("pg_tablespace", "oid oid, spcname, spcowner oid", nil)
-	pg("pg_foreign_table", "ftrelid oid, ftserver oid, ftoptions", nil)
-	pg("pg_statistic_ext", "oid oid, stxrelid oid, stxname, stxnamespace oid, stxkeys, stxkind, stxstattarget int", nil)
-	pg("pg_publication", "oid oid, pubname, pubowner oid, puballtables bool", nil)
-	pg("pg_publication_rel", "oid oid, prpubid oid, prrelid oid, prqual, prattrs", nil)
-	pg("pg_publication_namespace", "oid oid, pnpubid oid, pnnspid oid", nil)
-	pg("pg_opclass", "oid oid, opcname, opcmethod oid, opcdefault bool", nil)
-	pg("pg_auth_members", "roleid oid, member oid, grantor oid, admin_option bool", nil)
 	pg("pg_locks", "locktype, database oid, relation oid, pid int, mode, granted bool", nil)
 	for _, name := range []string{"pg_statio_all_tables", "pg_statio_user_tables", "pg_stat_all_tables", "pg_stat_user_tables"} {
 		pg(name, "relid oid, schemaname, relname", func(e *MVCCExecutor) (rows [][]any) {

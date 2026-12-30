@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
 	mrand "math/rand/v2"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -520,6 +522,8 @@ func init() {
 		"CONCAT": {0, -1, true, text, func(args []catalog.Value) (catalog.Value, error) {
 			return concatText(args, ""), nil
 		}},
+		"JSON_BUILD_OBJECT":  {0, -1, true, catalog.TypeJSON, buildObject},
+		"JSONB_BUILD_OBJECT": {0, -1, true, catalog.TypeJSON, buildObject},
 		"CONCAT_WS": {1, -1, true, text, func(args []catalog.Value) (catalog.Value, error) {
 			if args[0].IsNull {
 				return catalog.Null(text), nil
@@ -580,6 +584,16 @@ func init() {
 				return n, err
 			}
 			return catalog.NewInt64(1), nil
+		}},
+		"ARRAY_REMOVE": {2, 2, true, text, func(args []catalog.Value) (catalog.Value, error) {
+			if args[0].IsNull {
+				return args[0], nil
+			}
+			items, err := parseArray(args[0].String())
+			items = slices.DeleteFunc(items, func(item catalog.Value) bool {
+				return item.IsNull == args[1].IsNull && (item.IsNull || item.String() == args[1].String())
+			})
+			return arrayOf(items), err
 		}},
 		"ARRAY_POSITION": {2, 2, false, catalog.TypeInt64, func(args []catalog.Value) (catalog.Value, error) {
 			items, err := parseArray(args[0].String())
@@ -709,7 +723,7 @@ func decode(args []catalog.Value) (catalog.Value, error) {
 func isVolatile(name string) bool {
 	switch name {
 	case "NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL",
-		"RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4", "CLOCK_TIMESTAMP":
+		"PG_EXPORT_SNAPSHOT", "RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4", "CLOCK_TIMESTAMP":
 		return true
 	}
 	return false
@@ -894,7 +908,14 @@ func (e *MVCCExecutor) sessionFunction(name string, args []catalog.Value) (v cat
 	case "CURRENT_SCHEMA":
 		return text(infoSchema)
 	case "CURRENT_SCHEMAS":
-		return text("{pg_catalog,public}")
+		var schemas []string
+		if !strings.EqualFold(str(0), "false") {
+			schemas = append(schemas, "pg_catalog")
+		}
+		if e.schemaPrefix() == "" {
+			schemas = append(schemas, infoSchema)
+		}
+		return text("{" + strings.Join(schemas, ",") + "}")
 	case "VERSION":
 		return text("PostgreSQL " + ServerVersion + " compatible, VeridicalDB")
 	case "PG_PARTITION_ANCESTORS":
@@ -927,7 +948,29 @@ func (e *MVCCExecutor) sessionFunction(name string, args []catalog.Value) (v cat
 		"HAS_SCHEMA_PRIVILEGE", "HAS_TABLE_PRIVILEGE", "HAS_DATABASE_PRIVILEGE":
 		return catalog.NewBool(true), true, nil
 	case "PG_GET_USERBYID":
-		return text(e.userName())
+		return text(e.roleName(str(0)))
+	case "ACLDEFAULT":
+		if len(args) != 2 || args[0].IsNull || args[1].IsNull {
+			return null()
+		}
+		return text(e.defaultACL(str(0), str(1)))
+	case "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_SQLBODY":
+		m := e.routineByOID(str(0))
+		switch {
+		case m == nil || strings.HasSuffix(strings.ToUpper(name), "SQLBODY"):
+			return null()
+		case strings.HasSuffix(strings.ToUpper(name), "RESULT"):
+			if result, ok := resultName(m).(string); ok {
+				return text(result)
+			}
+			return null()
+		}
+		return text(e.routineArguments(m, !strings.Contains(strings.ToUpper(name), "IDENTITY")))
+	case "PG_EXPORT_SNAPSHOT":
+		v, err = e.session.exportSnapshot()
+		return v, true, err
+	case "PG_GET_TRIGGERDEF":
+		return text(e.triggerDefinition(str(0)))
 	case "PG_ENCODING_TO_CHAR":
 		return text("UTF8")
 	case "FORMAT_TYPE":
@@ -970,4 +1013,47 @@ func (e *MVCCExecutor) backendID() int32 {
 		return e.session.BackendID
 	}
 	return 0
+}
+
+// buildObject makes a JSON object of keys and values that follow each other.
+func buildObject(args []catalog.Value) (catalog.Value, error) {
+	if len(args)%2 != 0 {
+		return catalog.Value{}, badArgument("argument list must have even number of elements")
+	}
+	var b strings.Builder
+	quote := func(s string) error {
+		var out strings.Builder
+		enc := json.NewEncoder(&out)
+		enc.SetEscapeHTML(false)
+		err := enc.Encode(s)
+		b.WriteString(strings.TrimSuffix(out.String(), "\n"))
+		return err
+	}
+	b.WriteByte('{')
+	for i, v := range args {
+		var err error
+		switch {
+		case i%2 == 0 && v.IsNull:
+			return catalog.Value{}, sqlstate.Errorf("22004", "argument %d: key must not be null", i+1)
+		case i%2 == 0:
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			err = quote(v.String())
+			b.WriteByte(':')
+		case v.IsNull:
+			b.WriteString("null")
+		case v.Type == catalog.TypeJSON:
+			b.WriteString(v.JSON)
+		case v.Type == catalog.TypeBool, v.Type == catalog.TypeDecimal, v.Type == catalog.TypeFloat64, isInteger(v.Type):
+			b.WriteString(v.String())
+		default:
+			err = quote(v.String())
+		}
+		if err != nil {
+			return catalog.Value{}, err
+		}
+	}
+	b.WriteByte('}')
+	return catalog.NewJSON(b.String()), nil
 }

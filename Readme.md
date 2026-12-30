@@ -18,7 +18,7 @@ PostgreSQL drivers and ORMs connect to it.
 
 ## Is it for you?
 
-It is a young database with one author, and it has had no external audit. It is
+It is a young database with one author, and it has had no external audit, only automated reviews. It is
 tested by killing it under load and by running real drivers against it, but it has
 nothing like the years of use behind PostgreSQL or SQLite.
 
@@ -181,16 +181,15 @@ optional client certificates, backups, Prometheus metrics and health checks.
 
 ## What is missing
 
-- **`pg_dump` and `pg_restore` do not work.** Use `veridicaldb backup` for backups and
-  `COPY` to get data out. The other direction works: what `pg_dump` writes for a
-  PostgreSQL database can be [loaded](OPERATIONS.md#loading-and-moving-data), if it only
+- `pg_dumpall`. [`pg_dump` and `pg_restore`](OPERATIONS.md#loading-and-moving-data) work,
+  for one database at a time. A dump of a PostgreSQL database can be loaded if it only
   uses what is listed above.
 - Replication, failover, partitioning, sharding, and more than one server process on a
   data directory.
 - `SERIALIZABLE`.
 - Array columns, `TIME`, `INTERVAL` columns, enums, user-defined types, extensions,
   materialized views, generated columns, and schemas other than `public`.
-- `CREATE TABLE AS`, temporary tables, cursors, `COMMENT ON`, `NaN` and infinity, and
+- `CREATE TABLE AS`, temporary tables, `COMMENT ON`, `NaN` and infinity, and
   indexes on expressions or part of a table.
 - `CREATE TABLE` and other changes of the schema cannot be rolled back.
 - `HAVING` without `GROUP BY`, `FULL JOIN ... USING`, `ON DELETE SET DEFAULT`, and

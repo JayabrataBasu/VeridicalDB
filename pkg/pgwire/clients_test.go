@@ -175,6 +175,11 @@ func TestExtendedQueryTypes(t *testing.T) {
 	w.send(MsgSync, nil)
 	w.wantNext("describe", `1 t(23,20,25,16,701,1082,1114) T(id:23,n:20,s:25,b:16,f:701,d:1082,ts:1114) Z(I)`)
 
+	w.parse("json", `SELECT CASE WHEN true THEN (SELECT json_build_object('a', $1::int)) END AS j`)
+	w.send(MsgDescribe, buildDescribePayload('S', "json"))
+	w.send(MsgSync, nil)
+	w.wantNext("a JSON function", `1 t(23) T(j:3802) Z(I)`)
+
 	be := binary.BigEndian
 	args := [][]byte{be.AppendUint32(nil, 7), be.AppendUint64(nil, 8), []byte("x"), {1}, be.AppendUint64(nil, math.Float64bits(1.5)),
 		be.AppendUint32(nil, 1), be.AppendUint64(nil, 1_500_000)}

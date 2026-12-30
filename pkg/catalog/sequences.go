@@ -321,3 +321,6 @@ func followColumns(sequences map[string]*Sequence, old, changed *TableMeta) map[
 	}
 	return updated
 }
+
+// Last returns the last value or, if none was taken yet, the first and false.
+func (s *Sequence) Last() (value int64, called bool) { return s.last, s.called }

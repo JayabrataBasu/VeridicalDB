@@ -76,6 +76,7 @@ type ProcedureMeta struct {
 	Body       string          `json:"body"`                  // original body text
 	Owner      string          `json:"owner,omitempty"`
 	Strict     bool            `json:"strict,omitempty"` // the result is NULL if an argument is
+	Void       bool            `json:"void,omitempty"`   // a function without a result
 	CreatedAt  int64           `json:"created_at"`
 }
 
@@ -324,4 +325,48 @@ func (pc *ProcedureCatalog) FunctionExists(name string) bool {
 	defer pc.mu.RUnlock()
 	_, exists := pc.find(pc.functions, name)
 	return exists
+}
+
+// SetOwner changes the owner of a function or procedure.
+func (pc *ProcedureCatalog) SetOwner(meta *ProcedureMeta, owner string) error {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.changeOwners(func(m *ProcedureMeta) bool { return m == meta }, owner)
+}
+
+// Disown clears a user's ownership in all databases.
+func (pc *ProcedureCatalog) Disown(user string) error {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.changeOwners(func(m *ProcedureMeta) bool { return m.Owner == user }, "")
+}
+
+// changeOwners replaces the entries that match by copies with another owner,
+// since others may be reading them. The caller holds the lock.
+func (pc *ProcedureCatalog) changeOwners(match func(*ProcedureMeta) bool, owner string) error {
+	old := make(map[*ProcedureMeta]*ProcedureMeta) // by copy
+	for _, all := range []map[string]*ProcedureMeta{pc.procedures, pc.functions} {
+		for key, m := range all {
+			if match(m) {
+				changed := *m
+				changed.Owner = owner
+				all[key] = &changed
+				old[&changed] = m
+			}
+		}
+	}
+	if len(old) == 0 {
+		return nil
+	}
+	err := pc.save()
+	if err != nil {
+		for _, all := range []map[string]*ProcedureMeta{pc.procedures, pc.functions} {
+			for key, m := range all {
+				if before := old[m]; before != nil {
+					all[key] = before
+				}
+			}
+		}
+	}
+	return err
 }

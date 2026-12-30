@@ -117,6 +117,13 @@ func (t *typer) statement(stmt ast.Statement) ([]catalog.Column, error) {
 		}
 		t.condition(stmt.Where, schema)
 		columns = t.returning(stmt.Returning, schema)
+	case *ast.DeclareCursorStmt:
+		_, err = t.statement(stmt.Query) // for its parameters
+	case *ast.FetchStmt:
+		if c := t.e.session.cursors[stmt.Name]; c != nil {
+			return c.columns, nil
+		}
+		return nil, noCursor(stmt.Name)
 	case *ast.ShowStmt:
 		if stmt.ShowType == "SETTING" {
 			return []catalog.Column{textCol(stmt.TableName)}, nil
@@ -249,6 +256,9 @@ func (t *typer) table(name string) ([]catalog.Column, error) {
 	if err == nil {
 		return meta.Columns, nil
 	}
+	if t.e.sequenceExists(name) == nil {
+		return sequenceColumns, nil
+	}
 	if view := t.e.view(name); view != nil {
 		var columns []catalog.Column
 		err := t.e.inView(func() (err error) {
@@ -312,6 +322,9 @@ func (t *typer) fromSchema(stmt *ast.SelectStmt) (*catalog.Schema, error) {
 // functionColumns returns the columns of a function in a FROM clause.
 func (t *typer) functionColumns(fn *ast.TableFunction, schema *catalog.Schema) []catalog.Column {
 	types := []catalog.DataType{catalog.TypeInt64}
+	if fn.Name == "PG_OPTIONS_TO_TABLE" {
+		return []catalog.Column{textCol("option_name"), textCol("option_value")}
+	}
 	if fn.Name != "UNNEST" {
 		for _, arg := range fn.Args {
 			t.expr(arg, schema, catalog.TypeUnknown)
@@ -870,6 +883,10 @@ func (t *typer) function(name string, args []ast.Expression, schema *catalog.Sch
 		first(catalog.TypeText)
 		rest(catalog.TypeInt64)
 		return catalog.TypeInt64
+	case "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT":
+		first(catalog.TypeText)
+		rest(catalog.TypeUnknown)
+		return catalog.TypeJSON
 	case "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "GROUPING":
 		first(catalog.TypeInt64)
 		return catalog.TypeInt64
@@ -879,7 +896,7 @@ func (t *typer) function(name string, args []ast.Expression, schema *catalog.Sch
 		value := first(want)
 		rest(catalog.TypeInt64)
 		return value
-	case "UNNEST", "GENERATE_SERIES", "GENERATE_SUBSCRIPTS":
+	case "UNNEST", "GENERATE_SERIES", "GENERATE_SUBSCRIPTS", "PG_OPTIONS_TO_TABLE":
 		if len(args) == 0 {
 			return catalog.TypeUnknown
 		}

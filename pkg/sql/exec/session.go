@@ -57,6 +57,9 @@ type Session struct {
 	sequenceValues map[string]int64
 	lastSequence   string
 
+	cursors       map[string]*cursor
+	preparedTypes map[string][]catalog.DataType // of the parameters of preparedStmts
+
 	// currentDatabase is the current database namespace for this session
 	currentDatabase string
 
@@ -402,6 +405,12 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 		return s.handleExecute(typedStmt)
 	case *ast.DeallocateStmt:
 		return s.handleDeallocate(typedStmt)
+	case *ast.DeclareCursorStmt:
+		return s.handleDeclareCursor(typedStmt)
+	case *ast.FetchStmt:
+		return s.handleFetch(typedStmt)
+	case *ast.CloseCursorStmt:
+		return s.handleCloseCursor(typedStmt)
 	}
 
 	if changesSchema(stmt) {
@@ -431,6 +440,10 @@ func (s *Session) execute(stmt ast.Statement) (*Result, error) {
 			s.invalidateQueryCacheForStatement(stmt)
 		}
 		return result, err
+	case *ast.LockTableStmt:
+		return s.handleLockTable(typedStmt)
+	case *ast.AlterOwnerStmt:
+		return s.handleAlterOwner(typedStmt)
 	case *ast.CreateIndexStmt:
 		if err := s.requireDatabaseSelected(); err != nil {
 			return nil, err
@@ -631,7 +644,7 @@ func changesSchema(stmt ast.Statement) bool {
 		*ast.CreateIndexStmt, *ast.DropIndexStmt,
 		*ast.CreateFTSIndexStmt, *ast.DropFTSIndexStmt,
 		*ast.CreateTriggerStmt, *ast.DropTriggerStmt,
-		*ast.DropDatabaseStmt, *ast.DropUserStmt: // which clears its ownerships
+		*ast.AlterOwnerStmt, *ast.DropDatabaseStmt, *ast.DropUserStmt: // which clears its ownerships
 		return true
 	}
 	return false
@@ -751,6 +764,7 @@ func (s *Session) endTransaction(name string, finish func(txn.TxID) error) (*Res
 	}
 	s.currentTx, s.savepoints = nil, nil
 	s.autocommit, s.readOnly, s.implicit = true, false, false
+	s.endCursors(err == nil && name == "COMMIT")
 	if err != nil {
 		return nil, err
 	}
@@ -827,6 +841,9 @@ func (s *Session) handleDropIndex(stmt *ast.DropIndexStmt) (*Result, error) {
 	}
 
 	idx := s.executor.findIndex(stmt.IndexName)
+	if idx == nil && s.executor.findTextIndex(stmt.IndexName) != nil {
+		return s.executor.executeDropFTSIndex(&ast.DropFTSIndexStmt{IndexName: stmt.IndexName})
+	}
 	switch {
 	case idx == nil && stmt.IfExists:
 		return &Result{Message: fmt.Sprintf("Index '%s' does not exist (IF EXISTS specified).", stmt.IndexName)}, nil
@@ -861,6 +878,10 @@ func (s *Session) Deallocate(name string) {
 
 func (s *Session) handlePrepare(stmt *ast.PrepareStmt) (*Result, error) {
 	s.preparedStmts[stmt.Name] = stmt.Statement
+	if s.preparedTypes == nil {
+		s.preparedTypes = make(map[string][]catalog.DataType)
+	}
+	s.preparedTypes[stmt.Name] = stmt.Types
 	return &Result{Message: "PREPARE"}, nil
 }
 
@@ -880,11 +901,20 @@ func (s *Session) handleExecute(stmt *ast.ExecuteStmt) (*Result, error) {
 	}
 
 	// Evaluate parameters
+	types := s.preparedTypes[stmt.Name]
+	if types != nil && len(types) != len(stmt.Params) {
+		return nil, sqlstate.Errorf(sqlstate.SyntaxError, "wrong number of parameters for prepared statement %q: expected %d but got %d", stmt.Name, len(types), len(stmt.Params))
+	}
 	params := make([]catalog.Value, len(stmt.Params))
 	for i, expr := range stmt.Params {
 		val, err := s.executor.EvaluateExpression(expr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to evaluate parameter %d: %w", i+1, err)
+		}
+		if types != nil && !val.IsNull {
+			if val, err = coerceValueMVCC(val, types[i]); err != nil {
+				return nil, fmt.Errorf("parameter %d: %w", i+1, err)
+			}
 		}
 		params[i] = val
 	}
@@ -1182,7 +1212,7 @@ func (s *Session) handleDropTrigger(stmt *ast.DropTriggerStmt) (*Result, error) 
 
 // routine returns what the catalog stores about a function or procedure.
 func routine(r *ast.Routine) (*catalog.ProcedureMeta, error) {
-	meta := &catalog.ProcedureMeta{Name: r.Name, Language: r.Language, Body: r.BodyText, Strict: r.Strict}
+	meta := &catalog.ProcedureMeta{Name: r.Name, Language: r.Language, Body: r.BodyText, Strict: r.Strict, Void: r.Void}
 	for _, p := range r.Params {
 		param := catalog.ProcParamMeta{Name: p.Name, Type: p.Type, Mode: catalog.ParamMode(p.Mode)}
 		if p.Default != nil {
@@ -1210,6 +1240,10 @@ func (s *Session) handleCreateProcedure(stmt *ast.CreateProcedureStmt) (*Result,
 	meta, err := routine(&stmt.Routine)
 	if err != nil {
 		return nil, err
+	}
+	meta.Owner = s.currentUser
+	if old, ok := s.procCat.GetProcedure(stmt.Name); ok {
+		meta.Owner = old.Owner
 	}
 	if err := s.procCat.CreateOrReplaceProcedure(meta); err != nil {
 		return nil, fmt.Errorf("create procedure: %w", err)
@@ -1243,6 +1277,10 @@ func (s *Session) handleCreateFunction(stmt *ast.CreateFunctionStmt) (*Result, e
 	meta, err := routine(&stmt.Routine)
 	if err != nil {
 		return nil, err
+	}
+	meta.Owner = s.currentUser
+	if old, ok := s.procCat.GetFunction(stmt.Name); ok {
+		meta.Owner = old.Owner
 	}
 	meta.ReturnType = stmt.ReturnType
 	if err := s.procCat.CreateOrReplaceFunction(meta); err != nil {

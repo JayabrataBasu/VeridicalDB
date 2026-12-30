@@ -251,6 +251,9 @@ func (e *MVCCExecutor) applySequenceOptions(s *catalog.Sequence, o ast.SequenceO
 		}
 	case catalog.TypeInt32:
 		s.Type = "integer"
+		if o.Small {
+			s.Type = "smallint"
+		}
 		least, greatest = typeBounds(s.Type)
 	case catalog.TypeInt64:
 		s.Type = "bigint"
@@ -320,7 +323,10 @@ func (e *MVCCExecutor) applySequenceOptions(s *catalog.Sequence, o ast.SequenceO
 }
 
 func typeBounds(name string) (least, greatest int64) {
-	if name == "integer" {
+	switch name {
+	case "smallint":
+		return math.MinInt16, math.MaxInt16
+	case "integer":
 		return math.MinInt32, math.MaxInt32
 	}
 	return math.MinInt64, math.MaxInt64
@@ -390,21 +396,29 @@ func (e *MVCCExecutor) executeDropSequence(stmt *ast.DropSequenceStmt) (*Result,
 	return &Result{Message: "DROP SEQUENCE"}, cat.DropSequences(func(s *catalog.Sequence) bool { return drop[s.ID] })
 }
 
+// sequenceOfDefault returns the name of the sequence that the default of a column
+// takes values from, or "".
+func (e *MVCCExecutor) sequenceOfDefault(col catalog.Column) string {
+	if !isSequenceDefault(col) {
+		return ""
+	}
+	expr, err := e.storedExpr(col.DefaultExpr)
+	if err != nil {
+		return ""
+	}
+	arg, _ := takesValues(expr)
+	if x, ok := arg.(*ast.LiteralExpr); ok {
+		return unqualified(x.Value.String())
+	}
+	return ""
+}
+
 // sequenceUser finds a column whose default uses a sequence.
 func (e *MVCCExecutor) sequenceUser(name string) (*catalog.TableMeta, string) {
 	for _, t := range e.tables() {
 		for _, col := range t.Columns {
-			if col.DefaultExpr == "" {
-				continue
-			}
-			expr, err := e.storedExpr(col.DefaultExpr)
-			if err != nil {
-				continue
-			}
-			if arg, ok := takesValues(expr); ok {
-				if x, ok := arg.(*ast.LiteralExpr); ok && strings.EqualFold(unqualified(x.Value.String()), name) {
-					return t, col.Name
-				}
+			if strings.EqualFold(e.sequenceOfDefault(col), name) {
+				return t, col.Name
 			}
 		}
 	}
@@ -471,4 +485,26 @@ func (s *Session) mayChangeSequence(seq *catalog.Sequence, table *catalog.TableM
 		return fmt.Errorf("%w: user %q does not own sequence %s", auth.ErrAccessDenied, s.currentUser, seq.Name)
 	}
 	return nil
+}
+
+// sequenceColumns are those of a sequence that is read like a table.
+var sequenceColumns = []catalog.Column{{Name: "last_value", Type: catalog.TypeInt64}, {Name: "log_cnt", Type: catalog.TypeInt64}, {Name: "is_called", Type: catalog.TypeBool}}
+
+// sequenceRow returns the only row of such a table.
+func (e *MVCCExecutor) sequenceRow(name string) (row []catalog.Value, ok bool, err error) {
+	last, called := int64(1), false
+	if s := e.mtm.Catalog().GetSequence(name); s != nil {
+		last, called = s.Last()
+	} else if t, column := e.serialColumn(name); t != nil {
+		id, err := e.mtm.LastID(t, column)
+		if err != nil {
+			return nil, true, err
+		}
+		if id > 0 {
+			last, called = id, true
+		}
+	} else {
+		return nil, false, nil
+	}
+	return []catalog.Value{catalog.NewInt64(last), catalog.NewInt64(0), catalog.NewBool(called)}, true, nil
 }

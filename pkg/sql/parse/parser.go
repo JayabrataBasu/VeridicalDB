@@ -23,6 +23,8 @@ type Parser struct {
 	unreadTok []token.Token // come before the lexer's
 	derived   int           // subqueries in FROM clauses so far
 	depth     int           // of what is being parsed
+	names     []Name        // see Names
+	ctes      []string      // of the WITH clauses around the current token
 	chained   int           // operators in long chains so far
 	looked    int           // tokens that joinParens has looked ahead
 }
@@ -130,8 +132,16 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		return p.parseDrop()
 	case token.TOKEN_BEGIN:
 		return p.parseBegin()
+	case token.TOKEN_DECLARE:
+		return p.parseDeclareCursor()
 	case token.TOKEN_IDENT:
 		switch strings.ToUpper(p.cur.Literal) {
+		case "FETCH":
+			return p.parseFetch()
+		case "CLOSE":
+			return p.parseClose()
+		case "LOCK":
+			return p.parseLock()
 		case "START":
 			if strings.EqualFold(p.peek.Literal, "TRANSACTION") {
 				return p.parseBegin()
@@ -210,6 +220,8 @@ func (p *Parser) parseWith() (ast.Statement, error) {
 	p.nextToken() // consume WITH
 
 	withClause := &ast.WithClause{}
+	outer := len(p.ctes)
+	defer func() { p.ctes = p.ctes[:outer] }()
 
 	// Check for RECURSIVE
 	if p.curTokenIs(token.TOKEN_RECURSIVE) {
@@ -231,6 +243,9 @@ func (p *Parser) parseWith() (ast.Statement, error) {
 		}
 		cte.Name = name
 		cte.Recursive = withClause.Recursive
+		if withClause.Recursive {
+			p.ctes = append(p.ctes, name)
+		}
 
 		// Optional column list: (col1, col2, ...)
 		if p.curTokenIs(token.TOKEN_LPAREN) {
@@ -297,6 +312,9 @@ func (p *Parser) parseWith() (ast.Statement, error) {
 		}
 
 		withClause.CTEs = append(withClause.CTEs, cte)
+		if !withClause.Recursive {
+			p.ctes = append(p.ctes, name)
+		}
 
 		// Check for more CTEs
 		if p.curTokenIs(token.TOKEN_COMMA) {
@@ -1177,18 +1195,37 @@ func (p *Parser) parseAlter() (ast.Statement, error) {
 		return p.parseAlterSequence()
 	}
 
+	for kind, is := range map[string]bool{"VIEW": p.curTokenIs(token.TOKEN_VIEW), "FUNCTION": p.curTokenIs(token.TOKEN_FUNCTION),
+		"PROCEDURE": p.curTokenIs(token.TOKEN_PROCEDURE), "DATABASE": p.curTokenIs(token.TOKEN_DATABASE)} {
+		if is {
+			p.nextToken()
+			return p.parseAlterOwner(kind)
+		}
+	}
+
 	// Expect TABLE
 	if err := p.expect(token.TOKEN_TABLE); err != nil {
 		return nil, err
 	}
 
 	// Table name
+	exists, err := p.parseIfExists(false)
+	if err != nil {
+		return nil, err
+	}
 	p.word("ONLY")
 	tableName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
+	if p.is("OWNER") {
+		stmt := &ast.AlterOwnerStmt{Kind: "TABLE", Name: tableName, IfExists: exists}
+		return stmt, p.parseOwnerTo(stmt)
+	}
 	first, err := p.parseAlterAction(tableName)
+	if first != nil {
+		first.TableExists = exists
+	}
 	for last := first; err == nil && p.curTokenIs(token.TOKEN_COMMA); last = last.Then {
 		p.nextToken()
 		last.Then, err = p.parseAlterAction(tableName)
@@ -1770,6 +1807,22 @@ func (p *Parser) parsePrepare() (*ast.PrepareStmt, error) {
 	name := p.cur.Literal
 	p.nextToken()
 
+	var types []catalog.DataType
+	if p.curTokenIs(token.TOKEN_LPAREN) {
+		for !p.curTokenIs(token.TOKEN_RPAREN) {
+			p.nextToken()
+			t, err := p.parseType()
+			if err != nil {
+				return nil, err
+			}
+			types = append(types, t.dataType)
+			if !p.curTokenIs(token.TOKEN_COMMA) && !p.curTokenIs(token.TOKEN_RPAREN) {
+				return nil, fmt.Errorf("expected , or ), got %q", p.cur.Literal)
+			}
+		}
+		p.nextToken()
+	}
+
 	// Optional AS
 	if p.curTokenIs(token.TOKEN_AS) {
 		p.nextToken()
@@ -1781,7 +1834,7 @@ func (p *Parser) parsePrepare() (*ast.PrepareStmt, error) {
 		return nil, err
 	}
 
-	return &ast.PrepareStmt{Name: name, Statement: stmt}, nil
+	return &ast.PrepareStmt{Name: name, Types: types, Statement: stmt}, nil
 }
 
 func (p *Parser) parseExecute() (*ast.ExecuteStmt, error) {
@@ -1868,32 +1921,7 @@ func (p *Parser) parseCreateDatabase() (*ast.CreateDatabaseStmt, error) {
 	}
 	stmt.Name = name
 
-	// Optional WITH OWNER = 'owner'
-	if p.curTokenIs(token.TOKEN_WITH) {
-		p.nextToken() // consume WITH
-		if !p.curTokenIs(token.TOKEN_OWNER) {
-			return nil, fmt.Errorf("expected OWNER after WITH")
-		}
-		p.nextToken() // consume OWNER
-		if !p.curTokenIs(token.TOKEN_EQ) {
-			return nil, fmt.Errorf("expected = after OWNER")
-		}
-		p.nextToken() // consume =
-		if !p.curTokenIs(token.TOKEN_STRING) && !p.isIdentifierOrContextualKeyword() {
-			return nil, fmt.Errorf("expected owner name, got %v", p.cur.Type)
-		}
-		if p.curTokenIs(token.TOKEN_STRING) {
-			stmt.Owner = p.cur.Literal
-		} else {
-			stmt.Owner, err = p.parseIdentifier()
-			if err != nil {
-				return nil, err
-			}
-		}
-		p.nextToken()
-	}
-
-	return stmt, nil
+	return stmt, p.parseDatabaseOptions(stmt)
 }
 
 // parseDropDatabase parses: DROP DATABASE [IF EXISTS] name
@@ -2466,7 +2494,7 @@ func (p *Parser) parseCreateFTSIndex() (*ast.CreateFTSIndexStmt, error) {
 	if !p.isName() {
 		return nil, fmt.Errorf("expected table name after ON")
 	}
-	tableName, err := p.parseIdentifier()
+	tableName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}

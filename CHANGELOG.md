@@ -56,6 +56,16 @@ Data loss and wrong results
 - After a failed write to the log nothing more is written, so that the log is not
   damaged further. Restart to recover.
 
+Security
+- **Anyone who could connect to the port could end the whole server**, without a
+  password, by asking for encryption again and again.
+- **`MERGE` let users find out what is in tables that they may not read.** It needs
+  `SELECT` on its target now. So do `UPDATE`, `DELETE` and `ON CONFLICT DO UPDATE` if they
+  use columns of the table, for instance in `WHERE`, as in PostgreSQL: some users may need
+  another `GRANT`.
+- SMALLINT columns refuse numbers that do not fit. Columns made before this still take
+  any INT; change them with `ALTER TABLE ... ALTER COLUMN ... TYPE SMALLINT`.
+
 ### Added: use with PostgreSQL drivers, ORMs and tools
 
 - psycopg, psycopg2, asyncpg, pg8000, node-postgres, pgx, lib/pq and JDBC work, and with
@@ -66,6 +76,12 @@ Data loss and wrong results
   message in one transaction.
 - `COPY ... FROM STDIN` and `TO STDOUT` as text, CSV and binary.
 - What `pg_dump` writes for a PostgreSQL database can be loaded.
+- `pg_dump` and `pg_restore` work with VeridicalDB. For this there are also cursors
+  (`DECLARE`, `FETCH`, `CLOSE`), `LOCK TABLE ... IN ACCESS SHARE MODE`, `ALTER ... OWNER TO`,
+  `ALTER TABLE IF EXISTS`, exported snapshots, and more system tables.
+- `DROP INDEX` drops full-text indexes, which could not be dropped at all.
+- Escapes with a number in strings, as in `E'\u00e9'`.
+- `TRIM(TRAILING ... FROM ...)`, `json_build_object`, and `WITH ORDINALITY` for every function.
 - NUMERIC (exact), SMALLINT, UUID, BYTEA, JSONB and TIMESTAMPTZ columns.
 - Sequences: CREATE, ALTER and DROP SEQUENCE, nextval, currval, lastval and setval.
 - READ COMMITTED, now the default; REPEATABLE READ, READ ONLY transactions, savepoints,

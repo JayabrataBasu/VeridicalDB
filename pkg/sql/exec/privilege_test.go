@@ -236,7 +236,13 @@ func TestMergePrivilegeEnforced(t *testing.T) {
 	if err := userCat.Grant("bob", "shipment", auth.PrivSelect); err != nil {
 		t.Fatalf("grant select: %v", err)
 	}
+	if _, err := session.ExecuteSQL(mergeSQL); err == nil {
+		t.Fatal("expected MERGE to be denied without SELECT on its target, which its condition reads")
+	}
+	if err := userCat.Grant("bob", "inventory", auth.PrivSelect); err != nil {
+		t.Fatalf("grant select: %v", err)
+	}
 	if _, err := session.ExecuteSQL(mergeSQL); err != nil {
-		t.Fatalf("expected MERGE to be allowed after GRANT UPDATE+INSERT, and SELECT on the source: %v", err)
+		t.Fatalf("expected MERGE to be allowed after GRANT UPDATE+INSERT, and SELECT on both tables: %v", err)
 	}
 }

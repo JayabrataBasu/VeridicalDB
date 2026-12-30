@@ -68,6 +68,9 @@ func (e *MVCCExecutor) setRows(fn *ast.TableFunction, outer *catalog.Schema, row
 	var rows [][]catalog.Value
 	eval := func(x ast.Expression) (catalog.Value, error) { return e.evalExpr(x, outer, row, tx) }
 	args := fn.Args
+	if fn.Name == "PG_OPTIONS_TO_TABLE" {
+		return nil, nil // nothing has any
+	}
 	if fn.Name == "GENERATE_SUBSCRIPTS" { // of an array: 1 to its length
 		if len(args) != 2 {
 			return nil, sqlstate.Errorf(sqlstate.UndefinedFunction, "generate_subscripts needs 2 arguments, not %d", len(args))
@@ -180,6 +183,9 @@ func (e *MVCCExecutor) source(name, alias string, tx *txn.Transaction) (*selectS
 			return nil, err
 		}
 		return newSource(name, alias, cteResultSchema(result), result.Rows), nil
+	}
+	if row, ok, err := e.sequenceRow(name); ok {
+		return newSource(name, alias, &catalog.Schema{Columns: sequenceColumns}, [][]catalog.Value{row}), err
 	}
 	return nil, err
 }

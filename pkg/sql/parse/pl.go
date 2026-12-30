@@ -45,6 +45,7 @@ func (p *Parser) parseRoutine(orReplace, function bool) (r ast.Routine, returns 
 		if p.curTokenIs(token.TOKEN_TABLE) || strings.EqualFold(p.cur.Literal, "SETOF") {
 			return r, returns, sqlstate.Errorf(sqlstate.FeatureNotSupported, "functions that return several rows are not supported")
 		}
+		r.Void = p.is("VOID")
 		if returns, err = p.parseReturnType(); err != nil {
 			return r, returns, err
 		}

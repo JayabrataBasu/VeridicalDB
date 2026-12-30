@@ -108,6 +108,10 @@ func (p *Parser) parseSet() (ast.Statement, error) {
 		prefix = "default_transaction_"
 		transaction = p.word("TRANSACTION")
 	}
+	if transaction && p.word("SNAPSHOT") {
+		id := p.cur.Literal
+		return &ast.SetStmt{Name: "transaction_snapshot", Value: id}, p.expect(token.TOKEN_STRING)
+	}
 	if transaction {
 		readOnly, isolation, err := p.parseTransactionModes()
 		if err != nil {

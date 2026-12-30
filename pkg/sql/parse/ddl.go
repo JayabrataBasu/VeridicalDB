@@ -395,12 +395,13 @@ func (p *Parser) parseDropIndex() (*ast.DropIndexStmt, error) {
 	return stmt, err
 }
 
-// parseTruncate parses: TRUNCATE [TABLE] name
+// parseTruncate parses: TRUNCATE [TABLE] [ONLY] name
 func (p *Parser) parseTruncate() (*ast.TruncateTableStmt, error) {
 	p.nextToken() // consume TRUNCATE
 	if p.curTokenIs(token.TOKEN_TABLE) {
 		p.nextToken()
 	}
+	p.word("ONLY")
 	name, err := p.parseTableName()
 	return &ast.TruncateTableStmt{TableName: name}, err
 }

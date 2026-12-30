@@ -65,6 +65,8 @@ func (c Column) Numeric() (precision, scale int) { return c.Length >> 16, c.Leng
 // TypeSQL returns the type of a column as it is written in CREATE TABLE.
 func TypeSQL(t DataType, length int) string {
 	switch {
+	case length == SmallInt && t == TypeInt32:
+		return "SMALLINT"
 	case length > 0 && t == TypeText:
 		return fmt.Sprintf("VARCHAR(%d)", length)
 	case length > 0 && t == TypeDecimal:
@@ -207,3 +209,8 @@ var (
 // InNanos reports whether a time can be given as nanoseconds since 1970, which
 // is so for the years from 1678 to 2261.
 func InNanos(t time.Time) bool { return !t.Before(minNanos) && !t.After(maxNanos) }
+
+// SmallInt is the Length of an INT column that is a SMALLINT: it is stored the
+// same, but holds only what fits in two bytes. Columns made by versions that did
+// not check this have 0, and are INT.
+const SmallInt = 2

@@ -241,6 +241,16 @@ func commandTag(stmt ast.Statement, result *exec.Result, rows int) string {
 		return "DROP INDEX"
 	case *ast.CreateExtensionStmt:
 		return "CREATE EXTENSION"
+	case *ast.DeclareCursorStmt:
+		return "DECLARE CURSOR"
+	case *ast.FetchStmt:
+		return fmt.Sprintf("FETCH %d", rows)
+	case *ast.CloseCursorStmt:
+		return "CLOSE CURSOR"
+	case *ast.LockTableStmt:
+		return "LOCK TABLE"
+	case *ast.AlterOwnerStmt:
+		return "ALTER " + stmt.Kind
 	case *ast.CreateSequenceStmt:
 		return "CREATE SEQUENCE"
 	case *ast.AlterSequenceStmt:

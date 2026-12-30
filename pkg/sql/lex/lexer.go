@@ -2,7 +2,9 @@
 package lex
 
 import (
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/token"
 )
@@ -417,7 +419,7 @@ func (l *Lexer) readEscapeString() (string, bool) {
 		case '\'':
 			if l.peekChar() != '\'' {
 				l.readChar()
-				return sb.String(), true
+				return sb.String(), utf8.ValidString(sb.String())
 			}
 			l.readChar()
 			sb.WriteByte('\'')
@@ -436,8 +438,24 @@ func (l *Lexer) readEscapeString() (string, bool) {
 				sb.WriteByte('\b')
 			case 'f':
 				sb.WriteByte('\f')
-			case 'x', 'u', 'U', '0', '1', '2', '3', '4', '5', '6', '7':
-				return "", false // numeric escapes are not supported
+			case 'x':
+				l.readChar()
+				if !l.readCode(&sb, 16, 1, 2) {
+					return "", false
+				}
+			case 'u', 'U':
+				digits := 4
+				if l.ch == 'U' {
+					digits = 8
+				}
+				l.readChar()
+				if !l.readCode(&sb, 16, digits, digits) {
+					return "", false
+				}
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				if !l.readCode(&sb, 8, 1, 3) {
+					return "", false
+				}
 			default:
 				sb.WriteByte(l.ch)
 			}
@@ -445,6 +463,35 @@ func (l *Lexer) readEscapeString() (string, bool) {
 			sb.WriteByte(l.ch)
 		}
 	}
+}
+
+// readCode reads from least to most digits, up to the last of them, and adds the
+// character that they are the code of. Four digits or more are of Unicode,
+// fewer are of one byte. The code 0 is refused, as PostgreSQL does.
+func (l *Lexer) readCode(sb *strings.Builder, base, least, most int) bool {
+	end := l.pos
+	for end < len(l.input) && end < l.pos+most {
+		if _, err := strconv.ParseUint(l.input[end:end+1], base, 8); err != nil {
+			break
+		}
+		end++
+	}
+	code, err := strconv.ParseUint(l.input[l.pos:end], base, 32)
+	if err != nil || end-l.pos < least || code == 0 {
+		return false
+	}
+	for l.pos < end-1 {
+		l.readChar()
+	}
+	switch {
+	case least < 4:
+		sb.WriteByte(byte(code))
+	case code > utf8.MaxRune || !utf8.ValidRune(rune(code)):
+		return false
+	default:
+		sb.WriteRune(rune(code))
+	}
+	return true
 }
 
 func (l *Lexer) readPlaceholder() string {

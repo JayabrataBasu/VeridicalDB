@@ -3,7 +3,9 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/auth"
@@ -49,6 +51,15 @@ func (s *Session) authorize(stmt ast.Statement) error {
 	switch stmt := stmt.(type) {
 	case *ast.PrepareStmt:
 		return nil // checked when executed
+	case *ast.AlterOwnerStmt:
+		return nil // it has its own checks
+	case *ast.LockTableStmt:
+		for _, name := range stmt.Tables {
+			if s.executor.view(name) == nil {
+				err = errors.Join(err, s.checkPrivilege(name, auth.PrivSelect))
+			}
+		}
+		return err
 	case *ast.ExplainStmt:
 		return s.authorize(stmt.Statement)
 
@@ -59,15 +70,18 @@ func (s *Session) authorize(stmt ast.Statement) error {
 		}
 		if c := stmt.OnConflict; err == nil && c != nil && !c.DoNothing {
 			err = s.checkPrivilege(stmt.TableName, auth.PrivUpdate)
+			if err == nil && s.readsTarget(c, stmt.TableName, "") {
+				err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
+			}
 		}
 	case *ast.UpdateStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivUpdate)
-		if err == nil && len(stmt.Returning) > 0 {
+		if err == nil && (len(stmt.Returning) > 0 || s.readsTarget(stmt, stmt.TableName, stmt.TableAlias)) {
 			err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
 		}
 	case *ast.DeleteStmt:
 		err = s.checkPrivilege(stmt.TableName, auth.PrivDelete)
-		if err == nil && len(stmt.Returning) > 0 {
+		if err == nil && (len(stmt.Returning) > 0 || s.readsTarget(stmt, stmt.TableName, stmt.TableAlias)) {
 			err = s.checkPrivilege(stmt.TableName, auth.PrivSelect)
 		}
 	case *ast.TruncateTableStmt:
@@ -137,6 +151,8 @@ func (s *Session) authorize(stmt ast.Statement) error {
 		if s.idxMgr != nil {
 			if idx := s.executor.findIndex(stmt.IndexName); idx != nil {
 				err = s.checkQualifiedOwner(idx.TableName)
+			} else if text := s.executor.findTextIndex(stmt.IndexName); text != nil {
+				err = s.checkQualifiedOwner(text.TableName)
 			}
 		}
 	case *ast.DropFTSIndexStmt:
@@ -187,6 +203,9 @@ func (s *Session) checkReads(node any, seen map[string]bool) error {
 				}
 			}
 			continue
+		}
+		if _, err := s.mtm.Catalog().GetTable(name); err != nil && !ctes[name] && s.executor.sequenceExists(name) == nil {
+			continue // everyone can take values from it, too
 		}
 		// A name in the WITH clause need not mean that everywhere in the
 		// statement. If there is a table of that name, it must be readable too.
@@ -253,6 +272,86 @@ func collectReads(v reflect.Value, tables, ctes map[string]bool) {
 	}
 }
 
+// readsTarget reports whether part of a statement uses the columns that the table
+// it changes has already. That needs the right to read them: otherwise whether
+// a row was changed, or an error, would tell what is in them.
+func (s *Session) readsTarget(node any, table, alias string) bool {
+	meta, err := s.mtm.Catalog().GetTable(table)
+	if err != nil {
+		return false // the statement will fail
+	}
+	columns := make(map[string]bool)
+	for _, col := range meta.Columns {
+		columns[strings.ToLower(col.Name)] = true
+	}
+	if alias == "" {
+		alias = table
+	}
+	return s.usesColumns(reflect.ValueOf(node), strings.ToLower(alias), columns)
+}
+
+// usesColumns looks for a column of a table below v, visiting every field as
+// collectReads does. columns has those that can be meant without the table's name.
+func (s *Session) usesColumns(v reflect.Value, table string, columns map[string]bool) bool {
+	uses := func(names ...string) bool {
+		return slices.ContainsFunc(names, func(name string) bool {
+			name = strings.ToLower(name)
+			return columns[name] || name == table || strings.HasPrefix(name, table+".")
+		})
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && s.usesColumns(v.Elem(), table, columns)
+	case reflect.Slice:
+		for i := range v.Len() {
+			if s.usesColumns(v.Index(i), table, columns) {
+				return true
+			}
+		}
+	case reflect.Struct:
+		if v.Type().PkgPath() != astPackage {
+			return false
+		}
+		found := false
+		switch n := v.Interface().(type) {
+		case ast.SelectStmt:
+			// The columns of its own tables hide those outside.
+			columns = maps.Clone(columns)
+			names := []string{n.TableName}
+			for _, join := range n.Joins {
+				names = append(names, join.TableName)
+			}
+			for _, name := range names {
+				if meta, err := s.mtm.Catalog().GetTable(name); err == nil {
+					for _, col := range meta.Columns {
+						delete(columns, strings.ToLower(col.Name))
+					}
+				}
+			}
+			found = uses(n.DistinctOn...) || uses(n.GroupBy...)
+		case ast.ColumnRef:
+			found = uses(n.Name)
+		case ast.SelectColumn:
+			found = uses(n.Name)
+		case ast.AggregateFunc:
+			found = uses(n.Arg)
+		case ast.OrderByClause:
+			found = uses(n.Column)
+		case ast.WindowSpec:
+			found = uses(n.PartitionBy...)
+		case ast.GroupingSet:
+			found = uses(n.Columns...)
+		case ast.MatchAgainstExpr:
+			found = uses(n.Columns...)
+		}
+		for i := 0; i < v.NumField() && !found; i++ {
+			found = v.Type().Field(i).IsExported() && s.usesColumns(v.Field(i), table, columns)
+		}
+		return found
+	}
+	return false
+}
+
 // checkPrivilege verifies that the authenticated user may perform priv on a
 // table: that they own it or were granted the privilege.
 func (s *Session) checkPrivilege(tableName string, priv auth.Priv) error {
@@ -300,6 +399,10 @@ func (s *Session) requireOwner(meta *catalog.TableMeta) error {
 // (UPDATE/DELETE/INSERT), rather than a single fixed privilege. See
 // AUDIT_2026-10.md finding Q11.
 func (s *Session) checkMergePrivileges(stmt *ast.MergeStmt) error {
+	// Even with DO NOTHING, the condition tells what is in the target.
+	if err := s.checkPrivilege(stmt.TargetTable, auth.PrivSelect); err != nil {
+		return err
+	}
 	for _, when := range stmt.WhenClauses {
 		var priv auth.Priv
 		switch when.Action.ActionType {
@@ -334,7 +437,12 @@ func (s *Session) disown(username string) error {
 			return err
 		}
 	}
-	return nil
+	if s.procCat != nil {
+		if err := s.procCat.Disown(username); err != nil {
+			return err
+		}
+	}
+	return s.mtm.Catalog().Disown(username)
 }
 
 func noSuchUser(name string) error {

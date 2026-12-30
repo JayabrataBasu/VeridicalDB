@@ -653,6 +653,7 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 		}
 	}
 	if p.peek.Type == token.TOKEN_LPAREN && !p.cur.Quoted {
+		p.noteName(true)
 		return p.parseFunction()
 	}
 	if p.isName() {
@@ -750,6 +751,9 @@ func (p *Parser) parseFunction() (ast.Expression, error) {
 	p.nextToken() // (
 	call := &ast.FunctionExpr{Name: name}
 
+	if name == "TRIM" {
+		return p.parseTrim()
+	}
 	switch {
 	case p.curTokenIs(token.TOKEN_RPAREN):
 	case aggregate && p.curTokenIs(token.TOKEN_STAR):
@@ -923,12 +927,16 @@ func (p *Parser) parseType() (typeName, error) {
 	}
 	takesLength := false
 	switch name {
-	case "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
+	case "INT", "INTEGER", "INT4":
 		t.dataType = catalog.TypeInt32
+	case "SMALLINT", "INT2":
+		t.dataType, t.length = catalog.TypeInt32, catalog.SmallInt
 	case "BIGINT", "INT8", "OID":
 		t.dataType = catalog.TypeInt64
-	case "SERIAL", "SERIAL4", "SMALLSERIAL", "SERIAL2":
+	case "SERIAL", "SERIAL4":
 		t.dataType, t.serial = catalog.TypeInt32, true
+	case "SMALLSERIAL", "SERIAL2":
+		t.dataType, t.length, t.serial = catalog.TypeInt32, catalog.SmallInt, true
 	case "BIGSERIAL", "SERIAL8":
 		t.dataType, t.serial = catalog.TypeInt64, true
 	case "TEXT", "STRING", "NAME":
@@ -1031,4 +1039,37 @@ func (p *Parser) parseType() (typeName, error) {
 		t = typeName{dataType: catalog.TypeText, array: true, elem: t.dataType}
 	}
 	return t, nil
+}
+
+// parseTrim parses the rest of TRIM([BOTH | LEADING | TRAILING] [characters]
+// FROM text), or of TRIM(text [, characters]).
+func (p *Parser) parseTrim() (ast.Expression, error) {
+	call := &ast.FunctionExpr{Name: "TRIM"}
+	if p.peek.Type != token.TOKEN_RPAREN && p.peek.Type != token.TOKEN_COMMA && p.peek.Literal != "." {
+		switch {
+		case p.is("LEADING"):
+			call.Name = "LTRIM"
+			p.nextToken()
+		case p.is("TRAILING"):
+			call.Name = "RTRIM"
+			p.nextToken()
+		case p.is("BOTH"):
+			p.nextToken()
+		}
+	}
+	var err error
+	if !p.curTokenIs(token.TOKEN_FROM) && !p.curTokenIs(token.TOKEN_RPAREN) {
+		if call.Args, err = p.parseExpressionList(); err != nil {
+			return nil, err
+		}
+	}
+	if p.curTokenIs(token.TOKEN_FROM) && len(call.Args) < 2 {
+		p.nextToken()
+		text, err := p.parseExpressionList()
+		if err != nil {
+			return nil, err
+		}
+		call.Args = append(text, call.Args...)
+	}
+	return call, p.expect(token.TOKEN_RPAREN)
 }
