@@ -1,7 +1,7 @@
 """Uses a server through Django: django_orm.py PORT."""
 import sys, traceback, datetime, os
 from django.conf import settings
-settings.configure(DEBUG=True, USE_TZ=True, SECRET_KEY='x', DEFAULT_AUTO_FIELD='django.db.models.BigAutoField', INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth', 'django.contrib.sessions', 'django.contrib.admin', 'django.contrib.messages', 'shop'], DATABASES={'default': {'ENGINE': 'django.db.backends.postgresql', 'NAME': 'db_django', 'USER': 'admin', 'PASSWORD': 'adminpw', 'HOST': '127.0.0.1', 'PORT': sys.argv[1]}})
+settings.configure(DEBUG=True, USE_TZ=True, TIME_ZONE='UTC', SECRET_KEY='x', DEFAULT_AUTO_FIELD='django.db.models.BigAutoField', INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth', 'django.contrib.sessions', 'django.contrib.admin', 'django.contrib.messages', 'shop'], DATABASES={'default': {'ENGINE': 'django.db.backends.postgresql', 'NAME': 'db_django', 'USER': 'admin', 'PASSWORD': 'adminpw', 'HOST': '127.0.0.1', 'PORT': sys.argv[1]}})
 import django
 django.setup()
 from django.core.management import call_command

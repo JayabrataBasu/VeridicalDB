@@ -68,9 +68,9 @@ func checkChanges(stmt ast.Statement) error {
 		}
 		for j, part := range parts {
 			reads := false
-			switch {
-			case j == i+1:
-			case j == 0:
+			switch j {
+			case i + 1:
+			case 0:
 				main := reflect.New(reflect.TypeOf(stmt).Elem()).Elem()
 				main.Set(reflect.ValueOf(stmt).Elem())
 				main.FieldByName("With").SetZero()

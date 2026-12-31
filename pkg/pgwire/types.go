@@ -200,7 +200,7 @@ func decodeParam(data []byte, oid int32, format int16) (catalog.Value, error) {
 		return exec.ParseText(string(data), dataType(oid))
 	}
 	if elem := elementOID(oid); elem != 0 {
-		return decodeArray(data, oid, elem)
+		return decodeArray(data, oid)
 	}
 	return catalog.Value{}, sqlstate.Errorf(sqlstate.FeatureNotSupported, "parameters of type %d are not supported", oid)
 }
@@ -266,7 +266,7 @@ func encodeNumeric(d decimal.D) []byte {
 }
 
 // decodeArray returns an array of one dimension in its text form.
-func decodeArray(data []byte, oid, elem int32) (catalog.Value, error) {
+func decodeArray(data []byte, oid int32) (catalog.Value, error) {
 	bad := badBinary(oid)
 	if len(data) < 12 {
 		return catalog.Value{}, bad
@@ -277,7 +277,7 @@ func decodeArray(data []byte, oid, elem int32) (catalog.Value, error) {
 	if ReadInt32(data) != 1 || len(data) < 20 {
 		return catalog.Value{}, sqlstate.Errorf(sqlstate.FeatureNotSupported, "only arrays of one dimension are supported")
 	}
-	elem = ReadInt32(data[8:])
+	elem := ReadInt32(data[8:])
 	n := int(ReadInt32(data[12:]))
 	data = data[20:]
 	if n < 0 || n > len(data)/4 {

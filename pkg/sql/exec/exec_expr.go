@@ -312,7 +312,7 @@ func compareAs(left, right catalog.Value, op token.TokenType) (catalog.Value, er
 	}
 	_, leftIsNumber := toNumeric(left)
 	_, rightIsNumber := toNumeric(right)
-	if left.Type != right.Type && !(leftIsNumber && rightIsNumber) {
+	if left.Type != right.Type && (!leftIsNumber || !rightIsNumber) {
 		// Text is read as whatever it is compared with, and a date is the
 		// start of a day.
 		var err error

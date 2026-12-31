@@ -258,7 +258,7 @@ func (v Value) Compare(other Value) int {
 	if other.IsNull {
 		return 1
 	}
-	if v.Type != other.Type && !(v.Type.IsTimestamp() && other.Type.IsTimestamp()) {
+	if v.Type != other.Type && (!v.Type.IsTimestamp() || !other.Type.IsTimestamp()) {
 		a, aIsInt, aOK := v.number()
 		b, bIsInt, bOK := other.number()
 		if aIsInt && bIsInt { // exactly, not as floats

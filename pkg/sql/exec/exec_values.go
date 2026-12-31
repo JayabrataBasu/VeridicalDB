@@ -190,7 +190,7 @@ func evalArithmetic(left, right catalog.Value, op token.TokenType) (catalog.Valu
 		ok = (result < m) == (n > 0)
 	case token.TOKEN_STAR:
 		result = m * n
-		ok = m == 0 || result/m == n && !(m == -1 && n == math.MinInt64)
+		ok = m == 0 || result/m == n && (m != -1 || n != math.MinInt64)
 	case token.TOKEN_SLASH:
 		ok = m != math.MinInt64 || n != -1
 		if ok {

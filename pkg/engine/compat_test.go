@@ -863,7 +863,7 @@ func TestAlterColumnTypeSurvivesReopen(t *testing.T) {
 	execAll(t, s, `ALTER TABLE a ALTER COLUMN x TYPE TEXT`, `INSERT INTO a (x) VALUES ('new')`, `ALTER TABLE a ALTER COLUMN x TYPE VARCHAR(10) USING x || '!'`, `DELETE FROM a WHERE id = 1`)
 	crash(t, db)
 	db, s = reopen(t, dir)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	checkQueries(t, s, []sqlCase{{`SELECT COUNT(*), MAX(id) FROM a`, "300,301"}, {`SELECT x FROM a WHERE id IN (2, 301) ORDER BY id`, "1!|new!"},
 		{`INSERT INTO a (x) VALUES ('z') RETURNING id`, "302"}})
 }

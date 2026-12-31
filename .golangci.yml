@@ -1,5 +1,5 @@
 # golangci-lint v2 configuration.
-# CI pins v2.7.2 (see .github/workflows/ci.yml).
+# CI pins v2.16.0 (see .github/workflows/ci.yml).
 version: "2"
 
 linters:

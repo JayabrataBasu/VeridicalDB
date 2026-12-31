@@ -165,32 +165,6 @@ func (h *HomeScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	return h, nil
 }
 
-// getIcon returns the icon for a menu item but somehow the backup section is not working!
-func (h *HomeScreen) getIcon(iconKey string) string {
-	switch iconKey {
-	case "Query":
-		return Icons.Query
-	case "Database":
-		return Icons.Database
-	case "Dashboard":
-		return Icons.Dashboard
-	case "Users":
-		return Icons.Users
-	case "History":
-		return Icons.Clock
-	case "Backup":
-		return Icons.Backup
-	case "Settings":
-		return Icons.Settings
-	case "About":
-		return Icons.About
-	case "Exit":
-		return Icons.Exit
-	default:
-		return Icons.Bullet
-	}
-}
-
 // View renders the home screen with cyberpunk glow styling.
 func (h *HomeScreen) View() string {
 	var buf strings.Builder

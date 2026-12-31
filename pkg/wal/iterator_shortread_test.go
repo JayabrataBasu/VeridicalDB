@@ -30,10 +30,10 @@ func TestIteratorNextHandlesShortReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Pipe: %v", err)
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 
 	go func() {
-		defer w.Close()
+		defer func() { _ = w.Close() }()
 		for i := 0; i < len(encoded); i += 3 {
 			end := i + 3
 			if end > len(encoded) {
