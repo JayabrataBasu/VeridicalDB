@@ -20,7 +20,7 @@ func TestSessionEnforcesTablePrivileges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mkdir temp: %v", err)
 	}
-	defer os.RemoveAll(userDir)
+	defer func() { _ = os.RemoveAll(userDir) }()
 
 	t.Setenv("VERIDICALDB_DEFAULT_ADMIN_PASSWORD", "admin-pw")
 	userCat, err := auth.NewUserCatalog(userDir)
@@ -116,7 +116,7 @@ func TestCachedPlanSelectEnforcesPrivilege(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mkdir temp: %v", err)
 	}
-	defer os.RemoveAll(userDir)
+	defer func() { _ = os.RemoveAll(userDir) }()
 
 	t.Setenv("VERIDICALDB_DEFAULT_ADMIN_PASSWORD", "admin-pw")
 	userCat, err := auth.NewUserCatalog(userDir)
@@ -177,7 +177,7 @@ func TestMergePrivilegeEnforced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mkdir temp: %v", err)
 	}
-	defer os.RemoveAll(userDir)
+	defer func() { _ = os.RemoveAll(userDir) }()
 
 	t.Setenv("VERIDICALDB_DEFAULT_ADMIN_PASSWORD", "admin-pw")
 	userCat, err := auth.NewUserCatalog(userDir)

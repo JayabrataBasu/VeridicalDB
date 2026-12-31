@@ -293,7 +293,7 @@ func (e *MVCCExecutor) foreignKey(meta *catalog.TableMeta, def ast.ForeignKeyDef
 	}
 	for i := range own {
 		a, b := meta.Columns[own[i]], parent.Columns[theirs[i]]
-		if a.Type != b.Type && !(isInteger(a.Type) && isInteger(b.Type)) {
+		if a.Type != b.Type && (!isInteger(a.Type) || !isInteger(b.Type)) {
 			return fk, sqlstate.Errorf(sqlstate.DatatypeMismatch, "column %s of type %s cannot refer to column %s of type %s", a.Name, a.Type, b.Name, b.Type)
 		}
 		if (def.OnDelete == "SET NULL" || def.OnUpdate == "SET NULL") && a.NotNull {
@@ -609,7 +609,7 @@ func (e *MVCCExecutor) changeType(meta *catalog.TableMeta, i int, stmt *ast.Alte
 			}
 		}
 	}
-	if old != col.Type && !(isInteger(old) && isInteger(col.Type)) {
+	if old != col.Type && (!isInteger(old) || !isInteger(col.Type)) {
 		for _, fk := range meta.ForeignKeys {
 			if containsFold(fk.Columns, col.Name) {
 				return sqlstate.Errorf(sqlstate.DatatypeMismatch, "column %q cannot become %s: it has a foreign key to table %q", col.Name, col.Type, fk.RefTable)

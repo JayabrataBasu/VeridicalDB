@@ -191,9 +191,9 @@ func formatResult(result *exec.Result) string {
 	}
 
 	if result.RowsAffected > 0 {
-		sb.WriteString(fmt.Sprintf("(%d rows affected)\n", result.RowsAffected))
+		fmt.Fprintf(&sb, "(%d rows affected)\n", result.RowsAffected)
 	} else if len(result.Rows) > 0 {
-		sb.WriteString(fmt.Sprintf("(%d rows)\n", len(result.Rows)))
+		fmt.Fprintf(&sb, "(%d rows)\n", len(result.Rows))
 	}
 
 	return sb.String()

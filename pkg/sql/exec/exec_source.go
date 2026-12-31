@@ -848,9 +848,3 @@ func resolves(x ast.Expression, schema *catalog.Schema) bool {
 	_, _, simple := j.sides(x)
 	return simple
 }
-
-// isSystemSchema reports whether a table name is one of the system's.
-func isSystemSchema(name string) bool {
-	lower := strings.ToLower(name)
-	return strings.HasPrefix(lower, "information_schema.") || strings.HasPrefix(lower, "pg_catalog.")
-}

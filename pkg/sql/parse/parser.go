@@ -480,31 +480,6 @@ func (p *Parser) isWindowFunctionToken() bool {
 	return false
 }
 
-// windowFunctionName returns the name of the current window function token.
-func (p *Parser) windowFunctionName() string {
-	switch p.cur.Type {
-	case token.TOKEN_ROW_NUMBER:
-		return "ROW_NUMBER"
-	case token.TOKEN_RANK:
-		return "RANK"
-	case token.TOKEN_DENSE_RANK:
-		return "DENSE_RANK"
-	case token.TOKEN_NTILE:
-		return "NTILE"
-	case token.TOKEN_LAG:
-		return "LAG"
-	case token.TOKEN_LEAD:
-		return "LEAD"
-	case token.TOKEN_FIRST_VALUE:
-		return "FIRST_VALUE"
-	case token.TOKEN_LAST_VALUE:
-		return "LAST_VALUE"
-	case token.TOKEN_NTH_VALUE:
-		return "NTH_VALUE"
-	}
-	return ""
-}
-
 // isIdentifierOrContextualKeyword returns true if the current token is an identifier
 // or a contextual keyword that can be used as an identifier in certain positions.
 // This allows table/column names like "target", "source", "matched" etc.
@@ -583,23 +558,6 @@ func isNamePart(s string) bool {
 		}
 	}
 	return true
-}
-
-// aggregateName returns the name of the current aggregate function token.
-func (p *Parser) aggregateName() string {
-	switch p.cur.Type {
-	case token.TOKEN_COUNT:
-		return "COUNT"
-	case token.TOKEN_SUM:
-		return "SUM"
-	case token.TOKEN_AVG:
-		return "AVG"
-	case token.TOKEN_MIN:
-		return "MIN"
-	case token.TOKEN_MAX:
-		return "MAX"
-	}
-	return ""
 }
 
 // parseMerge parses: MERGE INTO target USING source ON condition

@@ -231,8 +231,8 @@ func (s *Session) checkReads(node any, seen map[string]bool) error {
 // added to the AST later cannot be overlooked.
 func collectReads(v reflect.Value, tables, ctes map[string]bool) {
 	add := func(name string) {
-		if name != "" {
-			tables[name] = tables[name]
+		if _, known := tables[name]; !known && name != "" {
+			tables[name] = false
 		}
 	}
 	switch v.Kind() {
