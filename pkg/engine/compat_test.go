@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/sqlstate"
@@ -286,15 +287,25 @@ func TestConstraintsHoldBetweenSessions(t *testing.T) {
 		}
 	}
 	execAll(t, s, `COMMIT`, `RESET lock_timeout`)
-	done := make(chan error)
-	go func() { // on its own, a statement waits for the other to finish
-		_, err := s.ExecuteSQL(`INSERT INTO child VALUES (1, 7)`)
+	// A row that is only being inserted is no parent yet, as in PostgreSQL.
+	if _, err := s.ExecuteSQL(`INSERT INTO child VALUES (1, 7)`); sqlstate.Of(err) != sqlstate.ForeignKeyViolation {
+		t.Errorf("child of a row that is not committed: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { // whether a row that is being deleted is one, the other decides
+		_, err := s.ExecuteSQL(`INSERT INTO child VALUES (1, 2)`)
 		done <- err
 	}()
-	mustExec(t, other, `COMMIT`)
-	if err := <-done; err != nil {
-		t.Error(err)
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait for the other transaction: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
+	mustExec(t, other, `COMMIT`)
+	if err := <-done; sqlstate.Of(err) != sqlstate.ForeignKeyViolation {
+		t.Errorf("child of a deleted row: %v", err)
+	}
+	mustExec(t, s, `INSERT INTO child VALUES (1, 7)`)
 	if _, err := s.ExecuteSQL(`INSERT INTO k VALUES (7, 'again')`); sqlstate.Of(err) != sqlstate.UniqueViolation {
 		t.Errorf("duplicate: %v", err)
 	}
