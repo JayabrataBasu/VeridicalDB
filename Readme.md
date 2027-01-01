@@ -16,17 +16,6 @@ PostgreSQL drivers and ORMs connect to it.
   views, foreign keys, triggers, PL/pgSQL functions, JSON, full-text search.
 - **Server or local**: a network server, a shell and a terminal UI in one program.
 
-## Is it for you?
-
-It is a young database with one author, and it has had no external audit, only automated reviews. It is
-tested by killing it under load and by running real drivers against it, but it has
-nothing like the years of use behind PostgreSQL or SQLite.
-
-It fits side projects, internal tools, learning and tests. **Do not make it the only
-copy of data that you cannot afford to lose**: take [backups](OPERATIONS.md), as with
-any database. There is no replication or failover, and it is not PostgreSQL: read
-[what is missing](#what-is-missing) first.
-
 ## Start
 
 Build it with Go 1.24 or later:
@@ -243,4 +232,4 @@ include "I agree to the CLA" in its description).
 
 ## License
 
-All Rights Reserved - see the [LICENSE](LICENSE) file for details.
+[Apache License 2.0](LICENSE). Copyright 2025-2027 Jayabrata Basu.

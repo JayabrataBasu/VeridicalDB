@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/internal/build"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/styles"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -61,7 +62,7 @@ func (m *Model) renderTopBar(width int) string {
 		conn = styles.FromHex(Icons.Disconnected, muted)
 	}
 	right := styles.FromHex(m.currentDBName()+" ", muted) + conn +
-		sep + styles.FromHex("v2.0.0 · Halcyon", rule) + " "
+		sep + styles.FromHex(build.Version+" · "+build.Codename, rule) + " "
 
 	gap := width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {

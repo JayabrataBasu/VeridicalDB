@@ -301,7 +301,7 @@ pytest --cov=veridicaldb tests/
 
 ## License
 
-MIT License - See main repository for details
+Apache License 2.0 - See main repository for details
 
 ## Contributing
 
