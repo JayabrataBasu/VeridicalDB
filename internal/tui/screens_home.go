@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 
+	"github.com/JayabrataBasu/VeridicalDB/internal/build"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/styles"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/theme"
 	tea "github.com/charmbracelet/bubbletea"
@@ -192,7 +193,7 @@ func (h *HomeScreen) View() string {
 		buf.WriteString(" " + theme.GradientText("VERIDICALDB", accent, highlight))
 	}
 	buf.WriteString("\n")
-	buf.WriteString("   " + styles.FromHex("An embeddable SQL database  ·  v2.0.0 Halcyon", muted))
+	buf.WriteString("   " + styles.FromHex("An embeddable SQL database  ·  "+build.Version+" "+build.Codename, muted))
 	buf.WriteString("\n\n")
 
 	// Menu.

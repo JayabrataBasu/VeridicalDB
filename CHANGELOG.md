@@ -2,10 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v3.0.0 - 2027-01-01
 
-Structural cleanup and the start of a phased remediation plan (see the
-"VeridicalDB Atlas" document).
+Harmony: no more lost data, and it works with PostgreSQL drivers, ORMs and tools.
+The licence is Apache-2.0 now; before, all rights were reserved.
 
 ### Fixed (2026-12 review)
 
