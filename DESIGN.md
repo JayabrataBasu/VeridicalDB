@@ -1,6 +1,6 @@
 # VeridicalDB Design Document
 
-**Version:** v3.0.0 (Harmony)  
+**Version:** v3.0.1 (Harmony)  
 **Last Updated:** January 2027  
 **Author:** Jayabrata Basu  
 **Repository:** https://github.com/JayabrataBasu/VeridicalDB

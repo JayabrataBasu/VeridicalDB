@@ -29,14 +29,14 @@ type DatabaseBrowser struct {
 type Database struct {
 	Name   string
 	Tables []Table
-	Size   int64 // bytes
+	Size   int64 // bytes, or -1 if not known
 }
 
 // Table represents a table with its columns
 type Table struct {
 	Name      string
 	Columns   []Column
-	RowCount  int64
+	RowCount  int64  // -1 if not known
 	Size      int64  // bytes
 	Type      string // "BASE TABLE", "VIEW", etc.
 	CreatedAt string
@@ -152,7 +152,7 @@ func (db *DatabaseBrowser) refreshFromCatalog() {
 	realDatabase := Database{
 		Name:   name,
 		Tables: make([]Table, 0, len(tableRows)),
-		Size:   0,
+		Size:   -1,
 	}
 
 	for _, tableRow := range tableRows {
@@ -167,8 +167,8 @@ func (db *DatabaseBrowser) refreshFromCatalog() {
 		realTable := Table{
 			Name:     tableName,
 			Type:     "BASE TABLE",
-			RowCount: 0,
-			Size:     0,
+			RowCount: -1, // counting would read the whole table
+			Size:     -1,
 			Columns:  make([]Column, 0, len(columnRows)),
 		}
 
@@ -491,7 +491,9 @@ func (db *DatabaseBrowser) renderBottomInfo() string {
 	// Database info
 	info.WriteString(labelStyle.Render(types.Icons.Database + " Database: "))
 	info.WriteString(valueStyle.Render(db.databases[db.selectedDBIdx].Name))
-	info.WriteString(labelStyle.Render(fmt.Sprintf(" (%s)", dbFormatBytes(db.databases[db.selectedDBIdx].Size))))
+	if size := db.databases[db.selectedDBIdx].Size; size >= 0 {
+		info.WriteString(labelStyle.Render(fmt.Sprintf(" (%s)", dbFormatBytes(size))))
+	}
 
 	// Table info
 	if db.selectedDBIdx < len(db.databases) {
@@ -500,9 +502,11 @@ func (db *DatabaseBrowser) renderBottomInfo() string {
 			table := tables[db.selectedTblIdx]
 			info.WriteString(labelStyle.Render("  ·  " + types.Icons.Table + " Table: "))
 			info.WriteString(valueStyle.Render(table.Name))
-			info.WriteString(labelStyle.Render(fmt.Sprintf(" (%d rows, %s)",
-				table.RowCount,
-				dbFormatBytes(table.Size))))
+			if table.RowCount >= 0 {
+				info.WriteString(labelStyle.Render(fmt.Sprintf(" (%d rows, %s)",
+					table.RowCount,
+					dbFormatBytes(table.Size))))
+			}
 
 			// Column info
 			if db.selectedColIdx < len(table.Columns) {
@@ -531,8 +535,8 @@ func (db *DatabaseBrowser) formatDatabaseLine(database Database, selected bool, 
 		width = 2
 	}
 	line := fmt.Sprintf("  %s", database.Name)
-	line = dbTruncateLine(line, width)
-	line = dbPadRight(line, width)
+	line = dbTruncateLine(line, width-2) // the marker takes two
+	line = dbPadRight(line, width-2)
 
 	p := db.palette()
 	if selected {
@@ -555,9 +559,12 @@ func (db *DatabaseBrowser) formatTableLine(table Table, selected bool, width int
 	if table.Type == "VIEW" {
 		icon = types.Icons.File
 	}
-	line := fmt.Sprintf("  %s %s (%d)", icon, table.Name, table.RowCount)
-	line = dbTruncateLine(line, width)
-	line = dbPadRight(line, width)
+	line := fmt.Sprintf("  %s %s", icon, table.Name)
+	if table.RowCount >= 0 {
+		line += fmt.Sprintf(" (%d)", table.RowCount)
+	}
+	line = dbTruncateLine(line, width-2) // the marker takes two
+	line = dbPadRight(line, width-2)
 
 	p := db.palette()
 	if selected {
@@ -590,8 +597,8 @@ func (db *DatabaseBrowser) formatColumnLine(column Column, selected bool, width 
 		nullable = " ?"
 	}
 	line := fmt.Sprintf("  %s%s: %s%s", indicators, column.Name, column.Type, nullable)
-	line = dbTruncateLine(line, width)
-	line = dbPadRight(line, width)
+	line = dbTruncateLine(line, width-2) // the marker takes two
+	line = dbPadRight(line, width-2)
 
 	p := db.palette()
 	if selected {

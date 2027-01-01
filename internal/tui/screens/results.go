@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/styles"
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/theme"
@@ -12,14 +13,12 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// ResultsScreen displays query results with pagination
+// ResultsScreen displays query results, as many rows as fit at a time.
 type ResultsScreen struct {
 	app         types.StyleProvider
 	result      *QueryResult
-	page        int
-	pageSize    int
+	top         int // the first row shown
 	colOffset   int
-	totalPages  int
 	displayCols int // Number of columns to display at once
 	elapsed     time.Duration
 	width       int
@@ -29,25 +28,27 @@ type ResultsScreen struct {
 // NewResultsScreen creates a new results viewer screen
 func NewResultsScreen(app types.StyleProvider) *ResultsScreen {
 	SyncScreenIcons()
-	return &ResultsScreen{
-		app:         app,
-		page:        0,
-		pageSize:    50,
-		colOffset:   0,
-		displayCols: 10,
-	}
+	return &ResultsScreen{app: app, displayCols: 10, width: 120, height: 40}
 }
 
 // SetResult updates the results to display.
 func (r *ResultsScreen) SetResult(result *QueryResult) {
 	r.result = result
-	r.page = 0
+	r.top = 0
 	r.colOffset = 0
-	if result != nil && len(result.Rows) > 0 {
-		r.totalPages = (len(result.Rows) + r.pageSize - 1) / r.pageSize
-	} else {
-		r.totalPages = 0
+}
+
+// pageSize returns how many rows fit: the screen also has a summary, a rule,
+// two lines of table header, and a footer.
+func (r *ResultsScreen) pageSize() int { return max(r.height-5, 1) }
+
+// scrollTo shows the rows from top on, or the last page if there are fewer.
+func (r *ResultsScreen) scrollTo(top int) {
+	rows := 0
+	if r.result != nil {
+		rows = len(r.result.Rows)
 	}
+	r.top = max(min(top, rows-r.pageSize()), 0)
 }
 
 // SetElapsed records how long the query took, shown in the results header.
@@ -69,17 +70,17 @@ func (r *ResultsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 				return ScreenChangeMsg{ScreenID: "editor"}
 			}
 
-		case "pgdown", "space":
-			// Next page
-			if r.page < r.totalPages-1 {
-				r.page++
-			}
+		case "pgdown", " ":
+			r.scrollTo(r.top + r.pageSize())
 
 		case "pgup":
-			// Previous page
-			if r.page > 0 {
-				r.page--
-			}
+			r.scrollTo(r.top - r.pageSize())
+
+		case "down", "j":
+			r.scrollTo(r.top + 1)
+
+		case "up", "k":
+			r.scrollTo(r.top - 1)
 
 		case "right", "l":
 			// Scroll columns right
@@ -94,20 +95,10 @@ func (r *ResultsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			}
 
 		case "home":
-			// First page
-			r.page = 0
+			r.scrollTo(0)
 
 		case "end":
-			// Last page
-			if r.totalPages > 0 {
-				r.page = r.totalPages - 1
-			}
-
-		case "ctrl+e":
-			// Export results (future implementation)
-			return r, func() tea.Msg {
-				return StatusMsg{Message: "Export functionality coming soon"}
-			}
+			r.scrollTo(len(r.rows()))
 		}
 
 	case tea.WindowSizeMsg:
@@ -118,20 +109,22 @@ func (r *ResultsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 		if r.displayCols < 1 {
 			r.displayCols = 1
 		}
+		r.scrollTo(r.top)
 	}
 
 	return r, nil
 }
 
+func (r *ResultsScreen) rows() [][]interface{} {
+	if r.result == nil {
+		return nil
+	}
+	return r.result.Rows
+}
+
 // View renders the results screen: a summary line, a full-width table, a footer.
 func (r *ResultsScreen) View() string {
-	width, height := r.width, r.height
-	if width <= 0 {
-		width = 120
-	}
-	if height <= 0 {
-		height = 40
-	}
+	width := r.width
 
 	accent, warn, ok, muted, border, text := "#00D9FF", "#FFB86C", "#55FF55", "#8A93A5", "#4A4E5A", "#E0E0E0"
 	if tp, is := r.app.(interface{ GetThemeManager() *theme.Manager }); is {
@@ -149,10 +142,6 @@ func (r *ResultsScreen) View() string {
 	b.WriteString(styles.FromHex(strings.Repeat("─", width), border) + "\n")
 
 	// ---- body ----
-	bodyHeight := height - 4
-	if bodyHeight < 3 {
-		bodyHeight = 3
-	}
 	switch {
 	case r.result == nil:
 		b.WriteString(indentLines(r.emptyState(muted, accent), 1))
@@ -163,15 +152,14 @@ func (r *ResultsScreen) View() string {
 		}
 		b.WriteString("  " + styles.FromHex(types.Icons.Success+" ", ok) + styles.FromHex(msg, text))
 	default:
-		b.WriteString(indentLines(r.renderCompactTable(width-2, bodyHeight, accent, muted, text), 1))
+		b.WriteString(indentLines(r.renderCompactTable(width-2, accent, muted, text), 1))
 	}
 
 	// ---- footer ----
 	b.WriteString("\n")
 	hints := strings.Join([]string{
-		styles.FromHexBold("PgUp/Dn", accent) + styles.FromHex(" page", muted),
+		styles.FromHexBold("↑↓ PgUp/Dn", accent) + styles.FromHex(" rows", muted),
 		styles.FromHexBold("←→", accent) + styles.FromHex(" columns", muted),
-		styles.FromHexBold("^E", accent) + styles.FromHex(" export", muted),
 		styles.FromHexBold("esc", accent) + styles.FromHex(" editor", muted),
 	}, styles.FromHex("  ", muted))
 	b.WriteString(" " + hints)
@@ -179,21 +167,19 @@ func (r *ResultsScreen) View() string {
 	return b.String()
 }
 
-// summaryLine builds "N rows · P columns · page 1/3 · 8.2ms".
+// summaryLine builds "N rows · P columns · 1–35 of N · 8.2ms".
 func (r *ResultsScreen) summaryLine(accent, ok, warn, muted string) string {
 	if r.result == nil {
 		return styles.FromHex("No query has been run yet", muted)
 	}
 	var seg []string
 	if len(r.result.Rows) > 0 {
-		unit := "rows"
-		if len(r.result.Rows) == 1 {
-			unit = "row"
-		}
-		seg = append(seg, styles.FromHexBold(fmt.Sprintf("%d %s", len(r.result.Rows), unit), ok))
-		seg = append(seg, styles.FromHex(fmt.Sprintf("%d columns", len(r.result.Columns)), muted))
-		if r.totalPages > 1 {
-			seg = append(seg, styles.FromHex(fmt.Sprintf("page %d/%d", r.page+1, r.totalPages), muted))
+		rows, columns := len(r.result.Rows), len(r.result.Columns)
+		seg = append(seg, styles.FromHexBold(plural(rows, "row"), ok))
+		seg = append(seg, styles.FromHex(plural(columns, "column"), muted))
+		if rows > r.pageSize() {
+			last := min(r.top+r.pageSize(), rows)
+			seg = append(seg, styles.FromHex(fmt.Sprintf("%d–%d of %d", r.top+1, last, rows), muted))
 		}
 	} else {
 		seg = append(seg, styles.FromHexBold("OK", ok))
@@ -211,7 +197,14 @@ func (r *ResultsScreen) summaryLine(accent, ok, warn, muted string) string {
 func (r *ResultsScreen) emptyState(muted, accent string) string {
 	return styles.FromHex("Run a statement in the ", muted) +
 		styles.FromHexBold("Editor", accent) +
-		styles.FromHex(" (Ctrl+Enter) and its results appear here.", muted)
+		styles.FromHex(" (Ctrl+R) and its results appear here.", muted)
+}
+
+func plural(n int, unit string) string {
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", n, unit)
 }
 
 func fmtDuration(d time.Duration) string {
@@ -224,15 +217,12 @@ func fmtDuration(d time.Duration) string {
 	return fmt.Sprintf("%.2fs", d.Seconds())
 }
 
-func (r *ResultsScreen) renderCompactTable(width, height int, accent, muted, text string) string {
+func (r *ResultsScreen) renderCompactTable(width int, accent, muted, text string) string {
 	if r.result == nil || len(r.result.Rows) == 0 {
 		return ""
 	}
 	if width < 12 {
 		width = 12
-	}
-	if height < 3 {
-		height = 3
 	}
 	if len(r.result.Columns) == 0 {
 		return styles.FromHex(types.Icons.Info+" No columns", muted)
@@ -248,34 +238,26 @@ func (r *ResultsScreen) renderCompactTable(width, height int, accent, muted, tex
 		return styles.FromHex(types.Icons.Info+" No visible columns", muted)
 	}
 
-	startRow := r.page * r.pageSize
-	endRow := min(startRow+r.pageSize, len(r.result.Rows))
-	if endRow > len(r.result.Rows) {
-		endRow = len(r.result.Rows)
-	}
-	if startRow >= endRow {
-		startRow = 0
-		endRow = min(r.pageSize, len(r.result.Rows))
-	}
-
-	// Size each column to its widest value (header or a sampled cell), then
-	// clamp so the whole table fits the available width.
-	colWidths := make([]int, len(visibleCols))
-	for i, col := range visibleCols {
-		w := len(col)
-		sample := endRow
-		if sample > startRow+40 {
-			sample = startRow + 40
-		}
-		for ri := startRow; ri < sample; ri++ {
-			ci := startCol + i
-			if ci < len(r.result.Rows[ri]) {
-				if l := len(fmt.Sprintf("%v", r.result.Rows[ri][ci])); l > w {
-					w = l
-				}
+	rows := r.result.Rows[r.top:min(r.top+r.pageSize(), len(r.result.Rows))]
+	cells := make([][]string, len(rows))
+	for i, row := range rows {
+		cells[i] = make([]string, len(visibleCols))
+		for c := range visibleCols {
+			if startCol+c < len(row) {
+				cells[i][c] = cellText(row[startCol+c])
 			}
 		}
-		colWidths[i] = clampInt(w, 3, 40)
+	}
+
+	// Size each column to its widest value, then clamp so the whole table fits
+	// the available width.
+	colWidths := make([]int, len(visibleCols))
+	for i, col := range visibleCols {
+		w := lipgloss.Width(col)
+		for _, row := range cells {
+			w = max(w, lipgloss.Width(row[i]))
+		}
+		colWidths[i] = clampInt(w, 3, width)
 	}
 	// Shrink proportionally if we overflow.
 	total := len(visibleCols) - 1
@@ -327,56 +309,59 @@ func (r *ResultsScreen) renderCompactTable(width, height int, accent, muted, tex
 		sepWidth = width
 	}
 	b.WriteString(strings.Repeat("─", sepWidth))
-	b.WriteString("\n")
 
 	// Rows
-	for rowIdx := startRow; rowIdx < endRow && len(b.String()) < width*height; rowIdx++ {
-		row := r.result.Rows[rowIdx]
+	for i, row := range cells {
+		b.WriteString("\n")
 		style := cellStyle
-		if (rowIdx-startRow)%2 == 1 {
+		if (r.top+i)%2 == 1 {
 			style = altStyle
 		}
-
-		for i := 0; i < len(visibleCols); i++ {
-			colIdx := startCol + i
-			var valStr string
-			if colIdx < len(row) {
-				valStr = fmt.Sprintf("%v", row[colIdx])
-			}
-			valStr = truncateCell(valStr, colWidths[i])
-			if i > 0 {
+		for c, text := range row {
+			if c > 0 {
 				b.WriteString(" ")
 			}
-			b.WriteString(style.Render(padRight(valStr, colWidths[i])))
+			b.WriteString(style.Render(padRight(truncateCell(text, colWidths[c]), colWidths[c])))
 		}
-		b.WriteString("\n")
 	}
 
 	return b.String()
 }
 
 // Helper functions
+
+// cellText returns a value as one line of text.
+func cellText(v interface{}) string {
+	if v == nil {
+		return "NULL"
+	}
+	return strings.Map(func(c rune) rune {
+		switch {
+		case c == '\n':
+			return '↵'
+		case unicode.IsControl(c):
+			return ' '
+		}
+		return c
+	}, fmt.Sprint(v))
+}
+
 func padRight(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if len(s) >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-len(s))
+	return s + strings.Repeat(" ", max(width-lipgloss.Width(s), 0))
 }
 
 func truncateCell(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if len(s) <= width {
+	if lipgloss.Width(s) <= width {
 		return s
 	}
-	if width == 1 {
-		return "…"
+	used := 0
+	for i, c := range s {
+		used += lipgloss.Width(string(c))
+		if used >= width { // leave room for the ellipsis
+			return s[:i] + "…"
+		}
 	}
-	return s[:width-1] + "…"
+	return s
 }
 
 func min(a, b int) int {

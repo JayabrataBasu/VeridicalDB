@@ -8,7 +8,7 @@ build it yourself, or to use Docker, see the
 
 Take the file for your system from the
 [releases page](https://github.com/JayabrataBasu/VeridicalDB/releases). VERSION stands
-for the version, such as `v3.0.0`. Do not use v2.0.0 or older: they have bugs that lose
+for the version, such as `v3.0.1`. Do not use v2.0.0 or older: they have bugs that lose
 data.
 
 | System | File |

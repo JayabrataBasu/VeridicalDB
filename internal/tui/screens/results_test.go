@@ -39,8 +39,8 @@ func TestResultsSetResultUpdatesPagination(t *testing.T) {
 	result := &QueryResult{Columns: []string{"id"}, Rows: rows}
 	screen.SetResult(result)
 
-	if screen.totalPages != 2 {
-		t.Fatalf("expected 2 pages, got %d", screen.totalPages)
+	if view := screen.View(); !strings.Contains(view, "1–35 of 60") {
+		t.Fatalf("expected the first 35 of 60 rows:\n%s", view)
 	}
 }
 

@@ -176,10 +176,10 @@ Database Browser (Tab/Shift+Tab between panels):
   Home / End ............... Jump to start/end of list
 
 Results Panel:
-  ↑ / ↓ or PgUp/PgDn/Space . Navigate / page through rows
+  ↑ / ↓ or PgUp/PgDn/Space . Scroll by a row / a page
   ← / → or h / l ........... Navigate columns
   Home / End ............... Jump to first/last row
-  Esc / q .................. Back to Home
+  Esc / q .................. Back to the editor
 
 Users / Backup / History screens:
   ↑ / ↓ or k / j ........... Navigate list
@@ -196,14 +196,14 @@ func helpPageEditor() string {
 ═══════════════════════════════════════════════════════════════
 
 Query Execution:
-  Ctrl+Enter / Ctrl+R ...... Execute query
+  Ctrl+R ................... Run the statements (the last result is shown)
   Ctrl+Up / Ctrl+Down ...... Previous / next query in history
 
 Editing:
   Tab / Shift+Tab .......... Indent / dedent line
-  Ctrl+K or Ctrl+L .......... Clear editor
+  Ctrl+K .................... Clear editor
   Ctrl+D .................... Duplicate line
-  Ctrl+Shift+K .............. Delete line
+  Ctrl+X .................... Delete line
   Alt+Shift+Up/Down ......... Move line up / down
   Ctrl+P .................... Toggle syntax preview pane
 
@@ -231,9 +231,6 @@ Application Control:
   ? / Ctrl+H ................ The same, except while typing text
   Ctrl+T ..................... Cycle color theme
   Ctrl+L ..................... Clear/redraw screen
-
-Export (Results Panel):
-  Ctrl+E ..................... Export results (CSV/JSON — coming soon)
 
 Tips:
   • Press F1 in any screen for this help overlay

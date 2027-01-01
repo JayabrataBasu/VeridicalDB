@@ -398,7 +398,7 @@ func (u *UsersScreen) View() string {
 		out.WriteString("\n")
 	}
 
-	out.WriteString(mutedStyle.Render("↑/↓ Navigate  c Create  d Delete  s Toggle superuser  g Grant  v Revoke  r Refresh  Esc Back"))
+	out.WriteString(mutedStyle.Width(u.width).Render("↑/↓ Navigate  c Create  d Delete  s Toggle superuser  g Grant  v Revoke  r Refresh  Esc Back"))
 
 	return out.String()
 }

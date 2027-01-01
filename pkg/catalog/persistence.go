@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"sync"
 	"time"
@@ -151,6 +152,10 @@ func (p *TUIPersistence) load() error {
 		return fmt.Errorf("failed to parse TUI metadata: %w", err)
 	}
 
+	for i := range metadata.QueryHistory { // older versions kept them
+		metadata.QueryHistory[i].QueryText = hidePasswords(metadata.QueryHistory[i].QueryText)
+	}
+
 	// Migrate if needed
 	if metadata.Metadata.Version != TUIPersistenceVersion {
 		if err := p.migrate(&metadata); err != nil {
@@ -191,7 +196,7 @@ func (p *TUIPersistence) save() error {
 
 	// Write to temp file first
 	tempPath := p.tempPath()
-	f, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
@@ -254,6 +259,13 @@ func (p *TUIPersistence) IsDirty() bool {
 // Query History Operations
 // ============================================================================
 
+var passwordLiteral = regexp.MustCompile(`(?is)(^|[^'"\w])PASSWORD\s*(?:E?'|\$).*`)
+
+// hidePasswords cuts a query off where it gives a password.
+func hidePasswords(query string) string {
+	return passwordLiteral.ReplaceAllString(query, "${1}PASSWORD ***")
+}
+
 // AddQueryToHistory adds a query execution record to history.
 func (p *TUIPersistence) AddQueryToHistory(queryText string, executionTimeMs int64, status string, errorMessage string, rowsAffected int64, database string) error {
 	p.mu.Lock()
@@ -261,7 +273,7 @@ func (p *TUIPersistence) AddQueryToHistory(queryText string, executionTimeMs int
 
 	record := QueryRecord{
 		ID:              uuid.New().String(),
-		QueryText:       queryText,
+		QueryText:       hidePasswords(queryText),
 		ExecutedAt:      time.Now(),
 		ExecutionTimeMs: executionTimeMs,
 		Status:          status,
