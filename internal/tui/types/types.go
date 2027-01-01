@@ -46,6 +46,7 @@ type QueryCompletedMsg struct {
 	Result   *QueryResult
 	Error    error
 	Duration time.Duration
+	Origin   string // the screen that ran the query
 }
 
 // Summary returns a short, human-readable description of a completed query for
@@ -74,6 +75,8 @@ func (m QueryCompletedMsg) Summary() string { return m.summary() }
 
 // QueryResult holds query execution results.
 type QueryResult struct {
+	RowsAffected int // by INSERT, UPDATE and the like
+
 	Columns []string
 	Rows    [][]interface{}
 	Message string

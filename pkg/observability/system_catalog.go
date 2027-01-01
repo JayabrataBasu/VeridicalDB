@@ -257,7 +257,7 @@ func (sc *SystemCatalog) GetColumns(tableName string) []SystemTableRow {
 	for i, col := range meta.Columns {
 		rows = append(rows, SystemTableRow{
 			Columns: []string{"column_id", "column_name", "data_type", "not_null"},
-			Values:  []interface{}{i, col.Name, col.Type.String(), col.NotNull},
+			Values:  []interface{}{i, col.Name, catalog.TypeSQL(col.Type, col.Length), col.NotNull},
 		})
 	}
 	return rows

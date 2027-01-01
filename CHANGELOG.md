@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## v3.0.1 - 2027-01-01
+
+Fixes the terminal UI (`veridicaldb --tui`). The server, the shell and drivers were not
+affected, and the data was stored correctly.
+
+- Results: NUMERIC, DATE, TIMESTAMPTZ, UUID and BYTEA values were shown as
+  `<nil>`, and some rows of long results could not be reached. Long values and
+  errors can be read.
+- Editor: runs several statements at once; Tab, Ctrl+D and moving a line change
+  the line with the cursor; Ctrl+Space suggests keywords; Ctrl+X deletes a line.
+  Leaving it while a query runs no longer blocks it. Run queries with Ctrl+R.
+- **The TUI kept passwords of new users in its query history.** It leaves them out,
+  and removes those in the history when it next writes it.
+- Browser: tables are no longer shown as having 0 rows, and types have their length.
+
 ## v3.0.0 - 2027-01-01
 
 Harmony: no more lost data, and it works with PostgreSQL drivers, ORMs and tools.

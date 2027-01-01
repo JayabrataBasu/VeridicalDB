@@ -3,6 +3,7 @@ package tui
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/screens"
@@ -10,6 +11,8 @@ import (
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/types"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/backup"
 	"github.com/JayabrataBasu/VeridicalDB/pkg/catalog"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/exec"
+	"github.com/JayabrataBasu/VeridicalDB/pkg/sql/parse"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -22,6 +25,7 @@ type Model struct {
 
 	// Shared session for database operations
 	session Session
+	queries sync.Mutex // held while the session runs a query
 
 	// Optional backup manager for the Backup screen (nil disables backup
 	// actions there). Not part of Session: backups aren't SQL-session state.
@@ -246,6 +250,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if screen, ok := m.screens[msg.ScreenID]; ok {
 			m.screen = screen
 			m.screenID = msg.ScreenID
+			if m.screenID != "editor" && m.screenID != "results" { // what they say about a query
+				m.lastError, m.statusMessage, m.lastQueryOK = "", "", false
+			}
 			// Only the current screen is told about new window sizes.
 			var resize tea.Cmd
 			m.screen, resize = screen.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height - 3})
@@ -257,7 +264,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screens.ExecuteQueryMsg:
 		// Execute query asynchronously
 		m.statusMessage = "Running query…"
-		return m, m.executeQuery(msg.SQL)
+		run, origin := m.executeQuery(msg.SQL), m.screenID
+		return m, func() tea.Msg {
+			done := run()
+			if completed, ok := done.(screens.QueryCompletedMsg); ok {
+				completed.Origin = origin
+				return completed
+			}
+			return done
+		}
 
 	case screens.QueryCompletedMsg:
 		// Record stats and update the results screen.
@@ -271,15 +286,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastError = ""
 			m.lastQueryOK = true
 			if msg.Result != nil {
-				m.lastQueryRows = len(msg.Result.Rows)
+				m.lastQueryRows = max(len(msg.Result.Rows), msg.Result.RowsAffected)
 			}
-			if resultsScreen, ok := m.screens["results"].(*screens.ResultsScreen); ok {
+			resultsScreen, ok := m.screens["results"].(*screens.ResultsScreen)
+			if ok && (msg.Origin == "" || msg.Origin == "editor") {
 				resultsScreen.SetResult(msg.Result)
 				resultsScreen.SetElapsed(msg.Duration)
 			}
 			m.statusMessage = msg.Summary()
 		}
-		// Forward to current screen
+		// The screen that ran it may have been left meanwhile. It must still know
+		// that the query is over, but not take the user elsewhere.
+		if origin, ok := m.screens[msg.Origin]; ok && msg.Origin != m.screenID {
+			m.screens[msg.Origin], _ = origin.Update(msg)
+			return m, nil
+		}
 		if m.screen != nil {
 			newScreen, cmd := m.screen.Update(msg)
 			m.screen = newScreen
@@ -434,8 +455,11 @@ func (m *Model) executeQuery(sqlQuery string) tea.Cmd {
 		if session == nil {
 			return screens.QueryCompletedMsg{Error: fmt.Errorf("no database session")}
 		}
+		// A session runs one statement at a time.
+		m.queries.Lock()
+		defer m.queries.Unlock()
 		start := time.Now()
-		result, err := session.ExecuteSQL(sqlQuery)
+		result, err := executeAll(session, sqlQuery)
 		elapsed := time.Since(start)
 
 		if err != nil {
@@ -452,10 +476,27 @@ func (m *Model) executeQuery(sqlQuery string) tea.Cmd {
 				Columns: result.Columns,
 				Rows:    convertRows(result.Rows),
 				Message: result.Message,
+
+				RowsAffected: result.RowsAffected,
 			},
 			Duration: elapsed,
 		}
 	}
+}
+
+// executeAll runs statements separated by semicolons up to the first that
+// fails, and returns the result of the last one.
+func executeAll(session Session, sql string) (result *exec.Result, err error) {
+	statements := parse.Split(sql)
+	if len(statements) < 2 {
+		return session.ExecuteSQL(sql)
+	}
+	for i, statement := range statements {
+		if result, err = session.ExecuteSQL(statement); err != nil {
+			return nil, fmt.Errorf("statement %d of %d: %w", i+1, len(statements), err)
+		}
+	}
+	return result, nil
 }
 
 // recordQueryHistory appends one entry to the on-disk TUI query history so
@@ -483,46 +524,18 @@ func (m *Model) recordQueryHistory(sqlQuery string, elapsed time.Duration, statu
 	_ = p.Save()
 }
 
-// convertRows converts catalog.Value rows to interface{} rows for display.
+// convertRows turns values into what the results screen shows; NULL is nil.
 func convertRows(catalogRows [][]catalog.Value) [][]interface{} {
-	if catalogRows == nil {
-		return nil
-	}
-
 	rows := make([][]interface{}, len(catalogRows))
 	for i, catalogRow := range catalogRows {
 		rows[i] = make([]interface{}, len(catalogRow))
 		for j, val := range catalogRow {
-			rows[i][j] = convertValue(val)
+			if !val.IsNull {
+				rows[i][j] = val.String()
+			}
 		}
 	}
 	return rows
-}
-
-// convertValue converts a catalog.Value to interface{} for display.
-func convertValue(v catalog.Value) interface{} {
-	if v.IsNull {
-		return nil
-	}
-
-	switch v.Type {
-	case catalog.TypeInt32:
-		return v.Int32
-	case catalog.TypeInt64:
-		return v.Int64
-	case catalog.TypeFloat64:
-		return v.Float64
-	case catalog.TypeText:
-		return v.Text
-	case catalog.TypeBool:
-		return v.Bool
-	case catalog.TypeTimestamp:
-		return v.Timestamp
-	case catalog.TypeJSON:
-		return v.JSON
-	default:
-		return nil
-	}
 }
 
 // GetWidth returns the current terminal width

@@ -2,6 +2,7 @@ package screens
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/JayabrataBasu/VeridicalDB/internal/tui/components"
@@ -47,7 +48,7 @@ type EditorScreen struct {
 func NewEditorScreen(app types.StyleProvider) *EditorScreen {
 	SyncScreenIcons()
 	ta := textarea.New()
-	ta.Placeholder = "Type a SQL statement, then press Ctrl+Enter (or Ctrl+R) to run."
+	ta.Placeholder = "Type a SQL statement, then press Ctrl+R to run."
 	ta.Focus()
 	ta.CharLimit = 0 // No limit
 	ta.SetWidth(100)
@@ -85,6 +86,53 @@ func initializeAutocomplete() *components.AutocompleteManager {
 // CapturesText reports that typed characters are text here.
 func (e *EditorScreen) CapturesText() bool { return true }
 
+// Text returns what is in the editor.
+func (e *EditorScreen) Text() string { return e.textarea.Value() }
+
+// cursor returns the lines of the text, and the position of the cursor.
+func (e *EditorScreen) cursor() (lines [][]rune, row, col int) {
+	for _, line := range strings.Split(e.textarea.Value(), "\n") {
+		lines = append(lines, []rune(line))
+	}
+	row = min(e.textarea.Line(), len(lines)-1)
+	info := e.textarea.LineInfo()
+	return lines, row, min(info.StartColumn+info.ColumnOffset, len(lines[row]))
+}
+
+// setText replaces the text and places the cursor.
+func (e *EditorScreen) setText(lines [][]rune, row, col int) {
+	text := make([]string, len(lines))
+	for i, line := range lines {
+		text[i] = string(line)
+	}
+	e.textarea.SetValue(strings.Join(text, "\n"))
+	for e.textarea.Line() > row {
+		e.textarea.CursorUp()
+	}
+	e.textarea.SetCursor(max(col, 0))
+}
+
+// editLine changes the line with the cursor, and moves the cursor by shift.
+func (e *EditorScreen) editLine(shift int, change func(*syntax.LineOperations)) {
+	_, row, col := e.cursor()
+	e.lineOps.SetContent(e.textarea.Value())
+	e.lineOps.SetCursor(row)
+	change(e.lineOps)
+	var lines [][]rune
+	for _, line := range strings.Split(e.lineOps.GetContent(), "\n") {
+		lines = append(lines, []rune(line))
+	}
+	e.setText(lines, min(e.lineOps.GetCursor(), len(lines)-1), col+shift)
+}
+
+// wordStart returns where the word that ends at col starts.
+func wordStart(line []rune, col int) int {
+	for col > 0 && (isWordChar(line[col-1]) || line[col-1] == '_') {
+		col--
+	}
+	return col
+}
+
 // Init initializes the editor screen
 func (e *EditorScreen) Init() tea.Cmd {
 	return textarea.Blink
@@ -107,35 +155,20 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 				e.autocomplete.SelectNext()
 				return e, nil
 			case "enter", "tab":
-				selected := e.autocomplete.GetSelected()
-				if selected != "" {
-					// Insert selected keyword into editor
-					text := e.textarea.Value()
-					row := e.textarea.Line()
-					col := e.textarea.LineInfo().ColumnOffset
-					lines := strings.Split(text, "\n")
-
-					// Find the word being completed
+				if selected := e.autocomplete.GetSelected(); selected != "" {
+					lines, row, col := e.cursor()
 					line := lines[row]
-					wordStart := col
-					for wordStart > 0 && (isWordChar(rune(line[wordStart-1])) || line[wordStart-1] == '_') {
-						wordStart--
-					}
-
-					// Replace word with suggestion
-					before := line[:wordStart]
-					after := line[col:]
-					lines[row] = before + selected + after
-
-					e.textarea.SetValue(strings.Join(lines, "\n"))
-					e.textarea.SetCursor(len(before) + len(selected))
-					e.autocomplete.Hide()
+					start := wordStart(line, col)
+					lines[row] = append(append(slices.Clone(line[:start]), []rune(selected)...), line[col:]...)
+					e.setText(lines, row, start+len([]rune(selected)))
 				}
+				e.autocomplete.Hide()
 				return e, nil
 			case "esc":
 				e.autocomplete.Hide()
 				return e, nil
 			}
+			e.autocomplete.Hide()
 		}
 
 		// Global key handlers
@@ -153,38 +186,15 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			}
 			return e, nil
 
-		case "ctrl+space":
-			// Trigger autocomplete suggestions based on current text
-			text := e.textarea.Value()
-			row := e.textarea.Line()
-			col := e.textarea.LineInfo().ColumnOffset
-			lines := strings.Split(text, "\n")
-			if row >= 0 && row < len(lines) {
-				line := lines[row]
-				// Extract word being typed
-				wordStart := col
-				for wordStart > 0 && (isWordChar(rune(line[wordStart-1])) || line[wordStart-1] == '_') {
-					wordStart--
-				}
-				prefix := line[wordStart:col]
-				if prefix != "" {
-					e.autocomplete.GetSuggestions(prefix)
-					e.autocomplete.Show()
-				}
+		case "ctrl+@", "ctrl+space": // what terminals send for it is the former
+			lines, row, col := e.cursor()
+			if start := wordStart(lines[row], col); start < col {
+				e.autocomplete.GetSuggestions(string(lines[row][start:col]))
+			}
+			if !e.autocomplete.IsVisible() {
+				e.status = "No suggestions"
 			}
 			return e, nil
-
-		case "up":
-			if e.autocomplete.IsVisible() {
-				e.autocomplete.SelectPrev()
-				return e, nil
-			}
-
-		case "down":
-			if e.autocomplete.IsVisible() {
-				e.autocomplete.SelectNext()
-				return e, nil
-			}
 
 		case "ctrl+c":
 			// Return to home screen
@@ -193,17 +203,13 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			}
 
 		case "esc":
-			if e.autocomplete.IsVisible() {
-				e.autocomplete.Hide()
-				return e, nil
-			}
 			// Return to home screen
 			return e, func() tea.Msg {
 				return ScreenChangeMsg{ScreenID: "home"}
 			}
 
-		// Execute query with Ctrl+R, Ctrl+Enter, or Ctrl+M (some terminals send Ctrl+M for Ctrl+Enter)
-		case "ctrl+r", "ctrl+enter", "ctrl+m":
+		// Terminals send the same for Ctrl+Enter as for Enter.
+		case "ctrl+r":
 			sql := strings.TrimSpace(e.textarea.Value())
 			if sql != "" && !e.executing {
 				e.executing = true
@@ -216,66 +222,41 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			}
 			return e, nil
 
-		// Line operations (Task 10)
-		case "ctrl+shift+k":
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.DeleteLine()
-			e.textarea.SetValue(e.lineOps.GetContent())
+		case "ctrl+x":
+			e.editLine(0, func(l *syntax.LineOperations) { l.DeleteLine() })
 			e.status = "Line deleted"
 			return e, nil
 
 		case "alt+shift+down":
-			// Move line down
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.MoveLine(1)
-			e.textarea.SetValue(e.lineOps.GetContent())
+			e.editLine(0, func(l *syntax.LineOperations) { l.MoveLine(1) })
 			e.status = "Line moved down"
 			return e, nil
 
 		case "alt+shift+up":
-			// Move line up
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.MoveLine(-1)
-			e.textarea.SetValue(e.lineOps.GetContent())
+			e.editLine(0, func(l *syntax.LineOperations) { l.MoveLine(-1) })
 			e.status = "Line moved up"
 			return e, nil
 
 		case "ctrl+d":
-			// Duplicate line
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.DuplicateLine()
-			e.textarea.SetValue(e.lineOps.GetContent())
+			e.editLine(0, (*syntax.LineOperations).DuplicateLine)
 			e.status = "Line duplicated"
 			return e, nil
 
 		case "tab":
-			// Indent line
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.IndentLine(4)
-			e.textarea.SetValue(e.lineOps.GetContent())
+			e.editLine(4, func(l *syntax.LineOperations) { l.IndentLine(4) })
 			return e, nil
 
 		case "shift+tab":
-			// Dedent line
-			content := e.textarea.Value()
-			e.lineOps.SetContent(content)
-			e.lineOps.DedentLine(4)
-			e.textarea.SetValue(e.lineOps.GetContent())
+			lines, row, _ := e.cursor()
+			spaces := 0
+			for spaces < 4 && spaces < len(lines[row]) && lines[row][spaces] == ' ' {
+				spaces++
+			}
+			e.editLine(-spaces, func(l *syntax.LineOperations) { l.DedentLine(4) })
 			return e, nil
 
 		case "ctrl+k":
 			// Clear editor
-			e.textarea.Reset()
-			e.status = "Editor cleared"
-			return e, nil
-
-		case "ctrl+l":
-			// Clear editor (alternative)
 			e.textarea.Reset()
 			e.status = "Editor cleared"
 			return e, nil
@@ -294,7 +275,7 @@ func (e *EditorScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			if len(e.history) > 0 && e.historyIdx < len(e.history)-1 {
 				e.historyIdx++
 				e.textarea.SetValue(e.history[e.historyIdx])
-				e.status = "History: " + string(rune(e.historyIdx+1)) + "/" + string(rune(len(e.history)))
+				e.status = fmt.Sprintf("History: %d/%d", e.historyIdx+1, len(e.history))
 			} else if e.historyIdx == len(e.history)-1 {
 				e.historyIdx = len(e.history)
 				e.textarea.Reset()
@@ -350,8 +331,11 @@ func (e *EditorScreen) resizeTextarea() {
 	if h <= 0 {
 		h = 40
 	}
-	taW := w - 4 // frame padding
-	taH := h - 4 // header + rule + footer
+	taW := w - 4                                // frame padding
+	taH := h - 3 - lipgloss.Height(e.footer(w)) // header + rule
+	if popup := e.autocomplete.RenderSuggestions(); popup != "" {
+		taH -= lipgloss.Height(popup)
+	}
 	if e.showPreview {
 		taH = (taH * 3) / 5
 	}
@@ -372,12 +356,12 @@ func (e *EditorScreen) View() string {
 	if width <= 0 {
 		width = 120
 	}
-	accent, warn, ok, bad, muted, border := e.editorColors()
+	accent, _, ok, _, muted, border := e.editorColors()
 
 	var b strings.Builder
 
 	// Title row: name on the left, a clear run affordance on the right.
-	run := styles.FromHexBold(" "+types.Icons.Execute+" Run ", ok) + styles.FromHex("Ctrl+Enter", muted)
+	run := styles.FromHexBold(" "+types.Icons.Execute+" Run ", ok) + styles.FromHex("Ctrl+R", muted)
 	title := " " + styles.FromHexBold("SQL Editor", accent)
 	gap := width - lipgloss.Width(title) - lipgloss.Width(run) - 1
 	if gap < 1 {
@@ -410,14 +394,24 @@ func (e *EditorScreen) View() string {
 		}
 	}
 
-	// Footer: live status + key hints.
-	b.WriteString("\n")
+	b.WriteString("\n" + e.footer(width))
+
+	return b.String()
+}
+
+// footer returns the live status and key hints.
+func (e *EditorScreen) footer(width int) string {
+	accent, warn, ok, bad, muted, _ := e.editorColors()
+	var b strings.Builder
 	statusColor := muted
 	statusText := e.status
 	switch {
 	case e.executing:
 		statusColor, statusText = warn, "running…"
 	case strings.HasPrefix(e.status, "Error"):
+		// On lines of its own, so that it can be read to the end.
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(bad)).Width(width-2).MarginLeft(1).Render(e.status) + "\n")
+		statusText = "Failed"
 		statusColor = bad
 	case strings.Contains(strings.ToLower(e.status), "success"):
 		statusColor = ok
@@ -432,7 +426,7 @@ func (e *EditorScreen) View() string {
 	}
 	left := " " + styles.FromHex(statusText, statusColor) + "   " + meta
 	hints := strings.Join([]string{
-		styles.FromHexBold("^Enter", accent) + styles.FromHex(" run", muted),
+		styles.FromHexBold("^R", accent) + styles.FromHex(" run", muted),
 		styles.FromHexBold("^P", accent) + styles.FromHex(" preview", muted),
 		styles.FromHexBold("^K", accent) + styles.FromHex(" clear", muted),
 		styles.FromHexBold("esc", accent) + styles.FromHex(" back", muted),

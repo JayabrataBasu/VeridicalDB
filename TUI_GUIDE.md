@@ -35,18 +35,20 @@ go build -o build/veridicaldb ./cmd/veridicaldb && ./build/veridicaldb --tui
 
 **SQL Editor Screen:**
 
-- `Ctrl+R` or `Ctrl+Enter` - Execute query
+- `Ctrl+R` - Run the statements in the editor. They may be several, separated by `;`: the result of the last one is shown, and the first that fails stops the rest
 - `Ctrl+K` - Clear editor
-- `?` - Toggle help
+- `F1` - Help
+- `Tab` / `Shift+Tab` - Indent / dedent the line, `Ctrl+D` duplicates it, `Ctrl+X` deletes it, `Alt+Shift+↑` / `↓` moves it
+- `Ctrl+Space` - Suggest keywords for the word before the cursor
+- `Ctrl+P` - Preview with colours
 - `Ctrl+↑` / `Ctrl+↓` - Navigate query history
 - `Esc` - Return to menu
 
 **Results Screen:**
 
-- `PgUp` / `PgDn` - Navigate pages
+- `↑` / `↓` - Scroll by a row, `PgUp` / `PgDn` (or `Space`) by a page
 - `←` / `→` (or `h` / `l`) - Scroll columns
-- `Home` / `End` - Jump to first/last page
-- `Ctrl+E` - Export (coming soon)
+- `Home` / `End` - Jump to the first/last rows
 - `Esc` / `q` - Return to editor
 
 **Users Screen** (list/manage database users):
@@ -79,7 +81,7 @@ Restore/PITR is intentionally **not** available here — `veridicaldb restore` e
 - `r` - Refresh
 - `Esc` / `q` - Return to menu
 
-Shows every query actually run through the TUI (editor executions and the Users/Backup screens' SQL actions), persisted under the database's data directory.
+Shows every query actually run through the TUI (editor executions and the Users/Backup screens' SQL actions), persisted under the database's data directory. Passwords are left out.
 
 ### Features
 
